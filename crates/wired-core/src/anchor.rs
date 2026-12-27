@@ -10,14 +10,14 @@ use std::{
 use crate::{
     cert, frame,
     invite::{AnchorInfo, NetworkSecret, RelayInfo},
-    node::{Inner, Node, valid_name},
+    node::{Inner, Node, valid_name, warn_unsaved},
     peer::{Refusal, reply_err, request},
     proto::{
         Cert, Delta, ErrorCode, JOIN_EXPORTER_LABEL, JOIN_MAC_CONTEXT, Open, PROTOCOL_VERSION, Reply, Role, Snapshot,
     },
     relay::{self, same_url},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use iroh::{PublicKey, SecretKey, endpoint::Connection, endpoint::SendStream};
 use tokio::sync::watch;
 use tracing::{debug, warn};
@@ -44,25 +44,25 @@ impl Inner {
     }
 
     /// Root: changes the network state, then persists and broadcasts it.
-    /// `change` returns whether anything changed.
-    pub(crate) fn update_snapshot(&self, change: impl FnOnce(&mut Snapshot) -> bool) {
+    /// `change` returns whether anything changed. An error means it is in effect but not saved.
+    pub(crate) fn update_snapshot(&self, change: impl FnOnce(&mut Snapshot) -> bool) -> Result<()> {
         let token = relay::token(&self.network_id, &self.secret.read().unwrap());
         let snap = {
             let mut guard = self.snap.write().unwrap();
             let mut next = (**guard).clone();
             if !change(&mut next) {
-                return;
+                return Ok(());
             }
             seal(&mut next, self.ep.secret_key(), token);
             *guard = Arc::new(next);
             guard.clone()
         };
-        self.snapshot_changed(snap);
+        self.snapshot_changed(snap)
     }
 
     /// After the snapshot changed (locally or by replication): enforce,
-    /// reconfigure relays, persist, publish.
-    pub(crate) fn snapshot_changed(&self, snap: Arc<Snapshot>) {
+    /// reconfigure relays, publish, persist. An error means only that saving failed.
+    pub(crate) fn snapshot_changed(&self, snap: Arc<Snapshot>) -> Result<()> {
         self.enforce_denied(&snap);
         if let Some(r) = &self.relay {
             *r.admission.write().unwrap() = self.admission(&snap);
@@ -75,7 +75,7 @@ impl Inner {
             a.updates.send_replace(snap);
         }
         self.snap_changed.notify_waiters();
-        self.persist();
+        self.persist()
     }
 
     /// Checks a join request and issues a certificate.
@@ -132,7 +132,7 @@ impl Inner {
                         return Err(not_approved(remote));
                     }
                     // Checked again under the lock: a revoke may have removed the key since.
-                    self.update_snapshot(|s| s.name_of(&rk).is_some() && upsert_anchor(s, info));
+                    warn_unsaved(self.update_snapshot(|s| s.name_of(&rk).is_some() && upsert_anchor(s, info)));
                 }
             }
             None => {
@@ -153,7 +153,7 @@ impl Inner {
                 // Check and claim under the snapshot lock, so concurrent joins
                 // cannot both take the same name.
                 let mut taken = false;
-                self.update_snapshot(|s| {
+                let saved = self.update_snapshot(|s| {
                     if s.members.contains_key(name) || s.name_of(&rk).is_some() {
                         taken = true;
                         return false;
@@ -164,6 +164,7 @@ impl Inner {
                     }
                     true
                 });
+                warn_unsaved(saved);
                 if taken {
                     return Err(Refusal(ErrorCode::NameTaken, format!("name {name:?} belongs to another key")));
                 }
@@ -174,7 +175,7 @@ impl Inner {
         // root changes the network; elsewhere the member re-announces later.
         if root && let Some(r) = relay {
             // Checked again under the lock: a revoke may have removed the key since.
-            self.update_snapshot(|s| s.name_of(&rk).is_some() && list_member_relay(s, r));
+            warn_unsaved(self.update_snapshot(|s| s.name_of(&rk).is_some() && list_member_relay(s, r)));
         }
 
         let role = if root && self.snapshot().is_anchor(&rk) { Role::Anchor } else { Role::Member };
@@ -357,6 +358,10 @@ fn upsert_anchor(s: &mut Snapshot, info: AnchorInfo) -> bool {
     true
 }
 
+/// The change stands even so: a full disk must not keep a revoked node in the network.
+const UNSAVED: &str = "the change is in effect, but saving it failed, so a restart may lose it; \
+     fix the state directory and run the command again (after a revoke or rotate: `wired rotate`)";
+
 /// Admin operations; only the root anchor can change the network.
 impl Node {
     fn require_root(&self, what: &str) -> Result<()> {
@@ -377,13 +382,15 @@ impl Node {
         ensure!(key != *inner.root.as_bytes(), "cannot revoke the root anchor");
         inner.anchor_state().approved.lock().unwrap().remove(&key);
         inner.rotate_secret();
-        inner.update_snapshot(|s| {
-            s.members.remove(name);
-            s.anchors.retain(|a| a.id != key);
-            s.relays.retain(|r| r.owner != Some(key));
-            s.denied.insert(key);
-            true
-        });
+        inner
+            .update_snapshot(|s| {
+                s.members.remove(name);
+                s.anchors.retain(|a| a.id != key);
+                s.relays.retain(|r| r.owner != Some(key));
+                s.denied.insert(key);
+                true
+            })
+            .context(UNSAVED)?;
         Ok(self.invite())
     }
 
@@ -393,7 +400,7 @@ impl Node {
         self.require_root("rotate the invite")?;
         self.inner.rotate_secret();
         // Bump the version so replicas pick up the new secret, and relays the new token.
-        self.inner.update_snapshot(|_| true);
+        self.inner.update_snapshot(|_| true).context(UNSAVED)?;
         Ok(self.invite())
     }
 
@@ -404,14 +411,16 @@ impl Node {
     pub fn add_relay(&self, url: &str) -> Result<()> {
         self.require_root("add relays")?;
         let url = relay::origin(url)?;
-        self.inner.update_snapshot(|s| {
-            // Keep an entry the relay's own node announced (it knows more).
-            if s.relays.iter().any(|r| same_url(&r.url, &url)) {
-                return false;
-            }
-            s.relays.push(RelayInfo { url, pin: None, qad_port: None, owner: None });
-            true
-        });
+        self.inner
+            .update_snapshot(|s| {
+                // Keep an entry the relay's own node announced (it knows more).
+                if s.relays.iter().any(|r| same_url(&r.url, &url)) {
+                    return false;
+                }
+                s.relays.push(RelayInfo { url, pin: None, qad_port: None, owner: None });
+                true
+            })
+            .context(UNSAVED)?;
         Ok(())
     }
 
@@ -419,12 +428,14 @@ impl Node {
     pub fn remove_relay(&self, url: &str) -> Result<()> {
         self.require_root("remove relays")?;
         let mut found = false;
-        self.inner.update_snapshot(|s| {
-            let before = s.relays.len();
-            s.relays.retain(|r| !same_url(&r.url, url));
-            found = s.relays.len() != before;
-            found
-        });
+        self.inner
+            .update_snapshot(|s| {
+                let before = s.relays.len();
+                s.relays.retain(|r| !same_url(&r.url, url));
+                found = s.relays.len() != before;
+                found
+            })
+            .context(UNSAVED)?;
         ensure!(found, "no relay {url}");
         Ok(())
     }
@@ -435,8 +446,7 @@ impl Node {
         self.require_root("approve anchors")?;
         ensure!(!self.inner.snapshot().denied.contains(id.as_bytes()), "that key is revoked");
         self.inner.anchor_state().approved.lock().unwrap().insert(*id.as_bytes());
-        self.inner.persist();
-        Ok(())
+        self.inner.persist().context(UNSAVED)
     }
 }
 

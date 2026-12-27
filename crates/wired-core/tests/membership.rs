@@ -390,3 +390,30 @@ async fn a_replica_restarted_with_an_invite_keeps_only_what_the_root_signed() {
     }
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_that_cannot_be_saved_takes_effect_but_reports_it() {
+    init_logs();
+    let dir = temp_dir("unsaved");
+    let spawn_root = || Node::builder("vps").anchor(local_anchor(None)).relay(local_relay()).state_dir(&dir).spawn();
+    let vps = spawn_root().await.unwrap();
+    let laptop = member("laptop", &vps.invite()).await.unwrap();
+
+    // A directory where the temporary file goes makes every save fail.
+    let block = dir.join("anchor").join("state.tmp");
+    std::fs::create_dir(&block).unwrap();
+    let failed = wired_core::admin::request(&dir, "revoke laptop").await.unwrap_err();
+    assert!(format!("{failed}").contains("saving it failed"), "{failed}");
+    assert!(!vps.members().iter().any(|m| m.name == "laptop"), "the revocation must stand");
+
+    // What the message says to do saves the revocation too.
+    std::fs::remove_dir(&block).unwrap();
+    wired_core::admin::request(&dir, "rotate").await.unwrap();
+    laptop.close().await;
+    vps.close().await;
+    let vps = spawn_root().await.unwrap();
+    assert!(!vps.members().iter().any(|m| m.name == "laptop"));
+    vps.close().await;
+    std::fs::remove_dir_all(dir).ok();
+}

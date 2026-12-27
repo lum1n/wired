@@ -232,6 +232,8 @@ pub(crate) struct Inner {
     pub(crate) known_relays: Mutex<BTreeSet<String>>,
     pub(crate) dir: Option<PathBuf>,
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Held while saving, so concurrent saves can't leave the older state on disk.
+    saving: Mutex<()>,
 }
 
 /// Where to look for the network before an anchor has told us.
@@ -614,10 +616,11 @@ impl Inner {
     }
 
     /// Writes what this node needs to restart (and, on the root, the invite).
-    pub(crate) fn persist(&self) {
-        let Some(dir) = &self.dir else { return };
+    pub(crate) fn persist(&self) -> Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let _saving = self.saving.lock().unwrap();
         let snapshot = (*self.snapshot()).clone();
-        let res = match &self.anchor {
+        match &self.anchor {
             Some(a) => state::save_anchor(
                 dir,
                 &AnchorDisk {
@@ -638,10 +641,12 @@ impl Inner {
                 ),
                 None => Ok(()),
             },
-        };
-        if let Err(e) = res {
-            warn!("saving state failed: {e:#}");
         }
+    }
+
+    /// [`Inner::persist`] where nobody is waiting to hear that it failed.
+    pub(crate) fn persist_or_warn(&self) {
+        warn_unsaved(self.persist());
     }
 
     /// Brings the endpoint in line with the network: connects to new relays,
@@ -699,6 +704,12 @@ impl Inner {
     /// The URL this node uses for a network relay: the relay it serves at its local address.
     fn reach<'a>(&'a self, url: &'a str) -> &'a str {
         self.relay.as_ref().map_or(url, |r| r.reach(url))
+    }
+}
+
+pub(crate) fn warn_unsaved(saved: Result<()>) {
+    if let Err(e) = saved {
+        warn!("saving state failed: {e:#}");
     }
 }
 
@@ -826,6 +837,7 @@ fn new_inner(
         known_relays: Mutex::new(bound.known),
         dir,
         tasks: Mutex::new(Vec::new()),
+        saving: Mutex::new(()),
     });
     // The relay this node serves refuses revoked keys from the start, not from the next snapshot.
     if let Some(r) = &inner.relay {
@@ -960,12 +972,12 @@ async fn spawn_anchor(b: Builder, cfg: AnchorConfig, key: SecretKey, dir: Option
                 warn!(saved = since, network = newer.version, "saved state was behind the network; caught up");
                 *inner.secret.write().unwrap() = secret;
                 *inner.snap.write().unwrap() = Arc::new(next);
-                inner.snapshot_changed(inner.snapshot());
+                warn_unsaved(inner.snapshot_changed(inner.snapshot()));
             }
             Err(e) => warn!("saved state is behind the network, but cannot catch up: {e:#}"),
         }
     }
-    inner.persist();
+    inner.persist_or_warn();
     inner.spawn(inner.clone().accept_loop());
 
     if is_root {

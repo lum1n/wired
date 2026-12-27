@@ -15,7 +15,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     cert, frame,
-    node::Inner,
+    node::{Inner, warn_unsaved},
     peer::{REQUEST_TIMEOUT, RemoteError, is_fatal, reply_err, request},
     proto::{ALPN, Cert, ErrorCode, Open, PROTOCOL_VERSION, Reply, Role, Snapshot},
 };
@@ -129,7 +129,7 @@ impl Inner {
         let want = if self.anchor.is_some() { Role::Anchor } else { Role::Member };
         if mine.body.role == want {
             *self.cert.write().unwrap() = Some(mine);
-            self.persist();
+            self.persist_or_warn();
             self.announce_cert();
         } else if self.cert.read().unwrap().is_none() {
             // A replica only gets anchor certificates from the root.
@@ -169,7 +169,7 @@ impl Inner {
         if snap.denied.contains(self.ep.id().as_bytes()) {
             error!("this node has been revoked from the network");
         }
-        self.snapshot_changed(snap);
+        warn_unsaved(self.snapshot_changed(snap));
     }
 
     /// Keeps a session with some anchor alive for the life of the node.
