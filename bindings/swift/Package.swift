@@ -19,6 +19,7 @@ let ffi: Target = useXCFramework
             .linkedLibrary("dl", .when(platforms: [.linux])),
             .linkedFramework("Security", .when(platforms: [.macOS, .iOS])),
             .linkedFramework("SystemConfiguration", .when(platforms: [.macOS, .iOS])),
+            .linkedLibrary("resolv", .when(platforms: [.macOS, .iOS])),
         ]
     )
 
@@ -34,6 +35,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("Security", .when(platforms: [.macOS, .iOS])),
                 .linkedFramework("SystemConfiguration", .when(platforms: [.macOS, .iOS])),
+                .linkedLibrary("resolv", .when(platforms: [.macOS, .iOS])),
             ]
         ),
         .executableTarget(name: "wired-echo", dependencies: ["Wired"], path: "Sources/WiredEcho"),
