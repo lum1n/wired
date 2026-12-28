@@ -4,6 +4,8 @@
 //! The invite contains the join secret, so it is a credential: anyone holding
 //! it can add a new node until the secret is rotated.
 
+use std::{collections::BTreeSet, time::Duration};
+
 use anyhow::{Context, Result, bail, ensure};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, KeyInit, Mac};
@@ -44,6 +46,38 @@ impl NetworkSecret {
         }
         m.verify_slice(tag).is_ok()
     }
+}
+
+/// Limits for an invite made with [`crate::Node::create_invite`].
+#[derive(Debug, Clone)]
+pub struct InviteOptions {
+    /// How many new nodes it can add.
+    pub uses: u32,
+    pub expires_in: Duration,
+    /// Only a node with this name can use it.
+    pub name: Option<String>,
+    /// Tags the nodes it adds get.
+    pub tags: BTreeSet<String>,
+}
+
+impl Default for InviteOptions {
+    /// One node, within a day.
+    fn default() -> Self {
+        Self { uses: 1, expires_in: Duration::from_secs(24 * 60 * 60), name: None, tags: BTreeSet::new() }
+    }
+}
+
+/// A limited invite that can still be used, as the root keeps it. Its secret stands in for
+/// the network's join secret, so whoever holds the invite never learns that one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenInvite {
+    pub secret: NetworkSecret,
+    /// How many more nodes it can add.
+    pub uses: u32,
+    /// Unix seconds.
+    pub expires: u64,
+    pub name: Option<String>,
+    pub tags: BTreeSet<String>,
 }
 
 /// How to reach one anchor directly (relays are listed separately).

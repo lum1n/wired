@@ -67,7 +67,7 @@ pids=()
 cleanup() { kill "${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 
-ip netns exec pub "$W" anchor --name vps --public-host 10.0.1.1 --state-dir "$work/vps" \
+ip netns exec pub "$W" anchor --new --name vps --public-host 10.0.1.1 --state-dir "$work/vps" \
     >"$work/invite" 2>"$work/vps.log" & pids+=($!)
 for _ in $(seq 50); do [[ -s "$work/invite" ]] && break; sleep 0.1; done
 export WIRED_INVITE=$(cat "$work/invite")

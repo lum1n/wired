@@ -8,6 +8,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, RwLock, Weak, atomic::AtomicU64},
     task::{Context as TaskCx, Poll},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -22,14 +23,14 @@ use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     anchor::AnchorState,
-    cert,
-    invite::{AnchorInfo, Invite, NetworkSecret, RelayInfo},
+    cert, identity,
+    invite::{AnchorInfo, Invite, NetworkSecret, OpenInvite, RelayInfo},
     peer::is_fatal,
-    proto::{ALPN, Cert, Role, Snapshot},
+    proto::{ALPN, Cert, Role, Snapshot, TAG_PREFIX},
     relay::{self, Admission, RelayServe, ServedRelay},
     state::{self, AnchorDisk, MemberDisk},
     tls,
@@ -37,7 +38,7 @@ use crate::{
 
 const DEFAULT_PORT: u16 = 7443;
 /// How long a node with no cached state keeps trying to join before giving up.
-const FIRST_JOIN: std::time::Duration = std::time::Duration::from_secs(120);
+const FIRST_JOIN: Duration = Duration::from_secs(120);
 
 /// Settings for running a node as an anchor. An anchor holds authority (the
 /// root key, or a replica of the network state); it does not need to be
@@ -77,10 +78,12 @@ pub struct Builder {
     ephemeral: bool,
     relay_only: bool,
     relay: Option<RelayServe>,
+    join_timeout: Option<Duration>,
 }
 
 impl Builder {
-    /// Network invite. Falls back to the `WIRED_INVITE` environment variable.
+    /// Network invite. Falls back to the `WIRED_INVITE` environment variable, then to the state
+    /// directory: a node that has joined before needs no invite.
     pub fn invite(mut self, invite: Invite) -> Self {
         self.invite = Some(invite);
         self
@@ -114,6 +117,13 @@ impl Builder {
     /// Keep everything in memory: no key file, no cache, no admin socket.
     pub fn ephemeral(mut self) -> Self {
         self.ephemeral = true;
+        self
+    }
+
+    /// How long a node that hasn't joined before keeps trying to, when no anchor lets it in yet
+    /// (default: 2 minutes). An attempt under way is finished first.
+    pub fn join_timeout(mut self, timeout: Duration) -> Self {
+        self.join_timeout = Some(timeout);
         self
     }
 
@@ -174,6 +184,44 @@ pub struct Member {
     pub name: String,
     pub id: PublicKey,
     pub anchor: bool,
+    pub tags: Vec<String>,
+}
+
+/// How to expose a local service; see [`Node::expose_with`].
+#[derive(Debug, Clone, Default)]
+pub struct ExposeOptions {
+    /// Who may connect, by node name or as `tag:<tag>`; `None` lets in every member.
+    pub allow: Option<Vec<String>>,
+    /// The service speaks HTTP/1.1: tell it who is calling in the `Wired-Node`, `Wired-Node-Id`
+    /// and `Wired-Tags` (comma-separated) request headers. Any the caller sent are removed.
+    /// Make sure the service can only be reached through Wired, or others can set them.
+    pub http_identity: bool,
+}
+
+/// A measured round trip to a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ping {
+    pub rtt: Duration,
+    pub path: Option<PathKind>,
+}
+
+/// How a node is doing; see [`Node::status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// Unix seconds; `None` before the first join. It is renewed at half its lifetime.
+    pub cert_expires: Option<u64>,
+    /// The anchor this node is in session with, by name. Always `None` on the root.
+    pub anchor: Option<String>,
+    pub relays: Vec<RelayStatus>,
+    /// Nodes it has a connection to.
+    pub peers: Vec<PeerStatus>,
+    pub services: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub name: String,
+    pub path: Option<PathKind>,
 }
 
 /// This node's connection to its home relay: the relay others reach it through.
@@ -232,6 +280,10 @@ pub(crate) struct Inner {
     pub(crate) known_relays: Mutex<BTreeSet<String>>,
     pub(crate) dir: Option<PathBuf>,
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The anchor we are in session with.
+    pub(crate) session: Mutex<Option<PublicKey>>,
+    /// Held while saving, so concurrent saves can't leave the older state on disk.
+    saving: Mutex<()>,
 }
 
 /// Where to look for the network before an anchor has told us.
@@ -249,7 +301,7 @@ impl Seed {
 
 pub(crate) struct Service {
     pub(crate) tx: mpsc::Sender<Stream>,
-    /// Node names allowed to open this service; `None` allows every member.
+    /// Node names, and `tag:<tag>`s, allowed to open this service; `None` allows every member.
     pub(crate) allow: Option<BTreeSet<String>>,
 }
 
@@ -306,7 +358,8 @@ impl Node {
     }
 
     /// An invite for this network. On the root anchor it carries the current
-    /// join secret; hand it to new nodes and treat it like a password.
+    /// join secret; hand it to new nodes and treat it like a password. It adds any number of
+    /// nodes: see [`Node::create_invite`] for one that doesn't. A member's may be out of date.
     pub fn invite(&self) -> String {
         self.inner.invite().encode()
     }
@@ -357,7 +410,12 @@ impl Node {
         snap.members
             .iter()
             .filter_map(|(name, key)| {
-                Some(Member { name: name.clone(), id: PublicKey::from_bytes(key).ok()?, anchor: snap.is_anchor(key) })
+                Some(Member {
+                    name: name.clone(),
+                    id: PublicKey::from_bytes(key).ok()?,
+                    anchor: snap.is_anchor(key),
+                    tags: snap.tags.get(name).into_iter().flatten().cloned().collect(),
+                })
             })
             .collect()
     }
@@ -367,7 +425,7 @@ impl Node {
         self.register(service, None)
     }
 
-    /// Accept streams for `service` only from the named nodes.
+    /// Accept streams for `service` only from the named nodes, and nodes with a tag given as `tag:<tag>`.
     pub fn listen_allow<I, S>(&self, service: &str, allow: I) -> Result<Listener>
     where
         I: IntoIterator<Item = S>,
@@ -375,7 +433,7 @@ impl Node {
     {
         let allow: BTreeSet<String> = allow.into_iter().map(Into::into).collect();
         for n in &allow {
-            ensure!(valid_name(n), "invalid node name {n:?} in allowlist");
+            ensure!(valid_name(n.strip_prefix(TAG_PREFIX).unwrap_or(n)), "invalid entry {n:?} in allowlist");
         }
         self.register(service, Some(allow))
     }
@@ -405,7 +463,7 @@ impl Node {
 
     /// Forward streams for `service` to a local TCP address, e.g. an existing HTTP server.
     pub fn expose(&self, service: &str, target: impl Into<String>) -> Result<Task> {
-        Ok(spawn_expose(&self.inner.rt, self.listen(service)?, target.into()))
+        self.expose_with(service, target, ExposeOptions::default())
     }
 
     /// Like [`Node::expose`], but only the named nodes may connect.
@@ -414,7 +472,50 @@ impl Node {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Ok(spawn_expose(&self.inner.rt, self.listen_allow(service, allow)?, target.into()))
+        let allow = Some(allow.into_iter().map(Into::into).collect());
+        self.expose_with(service, target, ExposeOptions { allow, ..Default::default() })
+    }
+
+    /// Like [`Node::expose`], with options.
+    pub fn expose_with(&self, service: &str, target: impl Into<String>, options: ExposeOptions) -> Result<Task> {
+        let ln = match options.allow {
+            Some(allow) => self.listen_allow(service, allow)?,
+            None => self.listen(service)?,
+        };
+        Ok(spawn_expose(&self.inner.rt, ln, target.into(), options.http_identity))
+    }
+
+    /// Times a round trip to `node`, connecting to it first if needed.
+    pub async fn ping(&self, node: &str) -> Result<Ping> {
+        self.inner.ping(node).await.with_context(|| format!("ping {node}"))
+    }
+
+    pub fn status(&self) -> Status {
+        let snap = self.inner.snapshot();
+        let mut peers: Vec<PeerStatus> = self
+            .inner
+            .peers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.conn.close_reason().is_none())
+            .map(|p| PeerStatus { name: p.name.clone(), path: path_of(&p.conn) })
+            .collect();
+        peers.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut services: Vec<String> = self.inner.services.lock().unwrap().keys().cloned().collect();
+        services.sort();
+        Status {
+            cert_expires: self.inner.cert.read().unwrap().as_ref().map(cert::valid_until),
+            anchor: self
+                .inner
+                .session
+                .lock()
+                .unwrap()
+                .map(|id| snap.name_of(id.as_bytes()).map_or_else(|| id.fmt_short().to_string(), str::to_string)),
+            relays: self.relay_status(),
+            peers,
+            services,
+        }
     }
 
     /// Listen on a local TCP address and forward each connection to `target` (`service@node`).
@@ -447,9 +548,7 @@ impl Node {
     pub fn path(&self, node: &str) -> Option<PathKind> {
         let key = *self.inner.snap.read().unwrap().members.get(node)?;
         let peer = self.inner.live_peer(PublicKey::from_bytes(&key).ok()?)?;
-        let paths = peer.conn.paths();
-        let selected = paths.iter().find(|p| p.is_selected())?;
-        Some(if selected.is_ip() { PathKind::Direct } else { PathKind::Relay })
+        path_of(&peer.conn)
     }
 
     /// Shuts the node down, the relay it serves included. Pending `Listener::accept` calls return
@@ -467,11 +566,25 @@ impl Node {
     }
 }
 
-fn spawn_expose(rt: &tokio::runtime::Handle, mut ln: Listener, target: String) -> Task {
+/// The path traffic on `conn` takes, once it has settled on one.
+pub(crate) fn path_of(conn: &Connection) -> Option<PathKind> {
+    let paths = conn.paths();
+    let selected = paths.iter().find(|p| p.is_selected())?;
+    Some(if selected.is_ip() { PathKind::Direct } else { PathKind::Relay })
+}
+
+fn spawn_expose(rt: &tokio::runtime::Handle, mut ln: Listener, target: String, http_identity: bool) -> Task {
     let handle = rt.spawn(async move {
         while let Some(mut stream) = ln.accept().await {
             let target = target.clone();
+            let node = ln.node.clone();
             tokio::spawn(async move {
+                if http_identity {
+                    if let Err(e) = identity::serve(stream, &target, node).await {
+                        debug!(%target, "expose: {e:#}");
+                    }
+                    return;
+                }
                 match TcpStream::connect(&target).await {
                     Ok(mut tcp) => {
                         let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
@@ -601,6 +714,10 @@ impl Inner {
         }
     }
 
+    pub(crate) fn tags_of(&self, node: &str) -> Vec<String> {
+        self.snapshot().tags.get(node).into_iter().flatten().cloned().collect()
+    }
+
     /// Whom the relay this node serves admits, as of `snap`.
     pub(crate) fn admission(&self, snap: &Snapshot) -> Admission {
         let keys = [*self.root.as_bytes(), *self.ep.id().as_bytes()];
@@ -614,10 +731,11 @@ impl Inner {
     }
 
     /// Writes what this node needs to restart (and, on the root, the invite).
-    pub(crate) fn persist(&self) {
-        let Some(dir) = &self.dir else { return };
+    pub(crate) fn persist(&self) -> Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let _saving = self.saving.lock().unwrap();
         let snapshot = (*self.snapshot()).clone();
-        let res = match &self.anchor {
+        match &self.anchor {
             Some(a) => state::save_anchor(
                 dir,
                 &AnchorDisk {
@@ -627,6 +745,7 @@ impl Inner {
                     snapshot,
                     approved: a.approved.lock().unwrap().clone(),
                     cert: if self.is_root() { None } else { self.cert.read().unwrap().clone() },
+                    invites: a.invites.lock().unwrap().clone(),
                 },
             )
             .and_then(|()| state::save_invite(dir, &self.invite().encode())),
@@ -638,10 +757,12 @@ impl Inner {
                 ),
                 None => Ok(()),
             },
-        };
-        if let Err(e) = res {
-            warn!("saving state failed: {e:#}");
         }
+    }
+
+    /// [`Inner::persist`] where nobody is waiting to hear that it failed.
+    pub(crate) fn persist_or_warn(&self) {
+        warn_unsaved(self.persist());
     }
 
     /// Brings the endpoint in line with the network: connects to new relays,
@@ -699,6 +820,12 @@ impl Inner {
     /// The URL this node uses for a network relay: the relay it serves at its local address.
     fn reach<'a>(&'a self, url: &'a str) -> &'a str {
         self.relay.as_ref().map_or(url, |r| r.reach(url))
+    }
+}
+
+pub(crate) fn warn_unsaved(saved: Result<()>) {
+    if let Err(e) = saved {
+        warn!("saving state failed: {e:#}");
     }
 }
 
@@ -826,6 +953,8 @@ fn new_inner(
         known_relays: Mutex::new(bound.known),
         dir,
         tasks: Mutex::new(Vec::new()),
+        session: Mutex::new(None),
+        saving: Mutex::new(()),
     });
     // The relay this node serves refuses revoked keys from the start, not from the next snapshot.
     if let Some(r) = &inner.relay {
@@ -842,34 +971,39 @@ async fn start_relay(b: &Builder, key: &SecretKey) -> Result<Option<ServedRelay>
 }
 
 async fn spawn_member(b: Builder, key: SecretKey, dir: Option<PathBuf>) -> Result<Node> {
-    let invite = match b.invite.clone() {
-        Some(i) => i,
-        None => std::env::var("WIRED_INVITE").context("no invite given and WIRED_INVITE is not set")?.parse()?,
+    let invite: Option<Invite> = match b.invite.clone() {
+        Some(i) => Some(i),
+        None => std::env::var("WIRED_INVITE").ok().filter(|i| !i.is_empty()).map(|i| i.parse()).transpose()?,
     };
-    let root = PublicKey::from_bytes(&invite.root).map_err(|e| anyhow!("bad root key in invite: {e}"))?;
+    let me = *key.public().as_bytes();
     let disk = match &dir {
-        Some(d) => {
-            state::load_member(d, &b.name)?.filter(|m| m.network_id == invite.network_id && m.root == invite.root)
-        }
+        Some(d) => state::load_member(d, &b.name)?.filter(|m| m.cert.body.node_id == me),
         None => None,
     };
-    let (cert, snap) = match disk {
-        Some(d) if d.cert.body.node_id == *key.public().as_bytes() => (Some(d.cert), cached(d.snapshot)),
-        _ => (None, Snapshot::default()),
+    let (network_id, root, secret) = match (&invite, &disk) {
+        (Some(i), _) => (i.network_id, i.root, i.secret.clone()),
+        // Its key is registered, so it proves nothing by a join secret; any will do.
+        (None, Some(d)) => (d.network_id, d.root, NetworkSecret::generate()),
+        (None, None) => bail!("no invite given, WIRED_INVITE is not set, and {:?} has not joined before", b.name),
     };
-    let (snap, seed) = seeded(snap, Some(&invite));
+    let root_key = PublicKey::from_bytes(&root).map_err(|e| anyhow!("bad root key in invite: {e}"))?;
+    let (cert, snap) = match disk.filter(|d| d.network_id == network_id && d.root == root) {
+        Some(d) => (Some(d.cert), cached(d.snapshot)),
+        None => (None, Snapshot::default()),
+    };
+    let (snap, seed) = seeded(snap, invite.as_ref());
 
     let relay = start_relay(&b, &key).await?;
     let relays = startup_relays(&snap, seed.as_ref(), &own_relay(&relay));
-    let token = relay::bearer(&relay::token(&invite.network_id, &invite.secret));
+    let token = relay::bearer(&relay::token(&network_id, &secret));
     let bound = bind_endpoint(key, &token, &relays, relay.as_ref(), None, b.relay_only).await?;
-    let inner = new_inner(b.name, bound, invite.network_id, root, invite.secret, cert, snap, seed, None, relay, dir);
+    let inner = new_inner(b.name, bound, network_id, root_key, secret, cert, snap, seed, None, relay, dir.clone());
     inner.learn_network(&inner.snapshot()).await;
 
     let cached = inner.cert.read().unwrap().as_ref().is_some_and(|c| cert::remaining(c) > 0);
     // A first join keeps trying for a while: the root may still be backing off from a relay that
     // didn't exist yet, as when this node's own relay was listed just before it started.
-    let deadline = std::time::Instant::now() + FIRST_JOIN;
+    let deadline = std::time::Instant::now() + b.join_timeout.unwrap_or(FIRST_JOIN);
     let first = loop {
         match inner.open_session_any().await {
             Ok(session) => break Ok(session),
@@ -895,7 +1029,17 @@ async fn spawn_member(b: Builder, key: SecretKey, dir: Option<PathBuf>) -> Resul
         }
     }
     inner.spawn(inner.clone().accept_loop());
-    Ok(Node { inner })
+    let node = Node { inner };
+    #[cfg(unix)]
+    if let Some(d) = &dir {
+        // Only for `wired status` and the like, so a node embedded in an app does without.
+        let path = state::member_sockets(d).join(format!("{}.sock", node.name()));
+        match crate::admin::spawn(node.clone(), path) {
+            Ok(handle) => node.inner.tasks.lock().unwrap().push(handle),
+            Err(e) => warn!("no admin socket: {e:#}"),
+        }
+    }
+    Ok(node)
 }
 
 async fn spawn_anchor(b: Builder, cfg: AnchorConfig, key: SecretKey, dir: Option<PathBuf>) -> Result<Node> {
@@ -904,6 +1048,11 @@ async fn spawn_anchor(b: Builder, cfg: AnchorConfig, key: SecretKey, dir: Option
         None => None,
     };
     let saved_version = disk.as_ref().map(|d| d.snapshot.version);
+    let mut invites = match &disk {
+        Some(d) if d.root == *key.public().as_bytes() => d.invites.clone(),
+        _ => Vec::new(),
+    };
+    invites.retain(|i| i.expires > cert::now_unix());
     let me = *key.public().as_bytes();
     let (network_id, root, secret, snap, approved, cert) = match (&cfg.replica_of, disk) {
         (None, Some(d)) if d.root == me => (d.network_id, d.root, d.secret, d.snapshot, d.approved, None),
@@ -938,15 +1087,20 @@ async fn spawn_anchor(b: Builder, cfg: AnchorConfig, key: SecretKey, dir: Option
     }
 
     let (snap, cert) = if is_root {
-        let snap = root_start(&snap, &key, &b.name, &info, &own_relay, &network_id, &secret)?;
+        let snap = root_start(&snap, &key, &b.name, &info, &own_relay, &network_id, &secret, &invites)?;
         (snap, Some(cert::issue(&key, None, network_id, key.public(), &b.name, Role::Anchor)))
     } else {
         (snap, cert)
     };
 
     let (updates, _) = watch::channel(Arc::new(snap.clone()));
-    let anchor =
-        AnchorState { info: info.clone(), approved: Mutex::new(approved), updates, watches: Default::default() };
+    let anchor = AnchorState {
+        info: info.clone(),
+        approved: Mutex::new(approved),
+        invites: Mutex::new(invites.clone()),
+        updates,
+        watches: Default::default(),
+    };
     let inner = new_inner(b.name, bound, network_id, root, secret, cert, snap, seed, Some(anchor), relay, dir.clone());
     inner.learn_network(&inner.snapshot()).await;
     if is_root
@@ -955,17 +1109,22 @@ async fn spawn_anchor(b: Builder, cfg: AnchorConfig, key: SecretKey, dir: Option
     {
         // The saved state is older than what the network has: carry on from the newest.
         let secret = newer.secret.clone().unwrap_or_else(|| inner.secret.read().unwrap().clone());
-        match root_start(&newer, &key, &inner.name, &info, &own_relay, &network_id, &secret) {
+        // Invites used up or cancelled since must not come back to life.
+        invites.retain(|i| newer.invite_tokens.contains_key(&relay::token(&network_id, &i.secret)));
+        match root_start(&newer, &key, &inner.name, &info, &own_relay, &network_id, &secret, &invites) {
             Ok(next) => {
+                if let Some(a) = &inner.anchor {
+                    *a.invites.lock().unwrap() = invites;
+                }
                 warn!(saved = since, network = newer.version, "saved state was behind the network; caught up");
                 *inner.secret.write().unwrap() = secret;
                 *inner.snap.write().unwrap() = Arc::new(next);
-                inner.snapshot_changed(inner.snapshot());
+                warn_unsaved(inner.snapshot_changed(inner.snapshot()));
             }
             Err(e) => warn!("saved state is behind the network, but cannot catch up: {e:#}"),
         }
     }
-    inner.persist();
+    inner.persist_or_warn();
     inner.spawn(inner.clone().accept_loop());
 
     if is_root {
@@ -1026,6 +1185,7 @@ fn own_relay(relay: &Option<ServedRelay>) -> Vec<RelayInfo> {
 
 /// The root's snapshot as it starts: registered under its name, with its current
 /// address and relay, at a new version and signed.
+#[allow(clippy::too_many_arguments)]
 fn root_start(
     snap: &Snapshot,
     key: &SecretKey,
@@ -1034,6 +1194,7 @@ fn root_start(
     own_relay: &[RelayInfo],
     network_id: &[u8; 16],
     secret: &NetworkSecret,
+    invites: &[OpenInvite],
 ) -> Result<Snapshot> {
     let me = *key.public().as_bytes();
     if let Some(owner) = snap.members.get(name)
@@ -1049,7 +1210,8 @@ fn root_start(
     // Our own relay replaces whatever we served last time.
     next.relays.retain(|r| r.owner != Some(me));
     next.relays.extend(own_relay.iter().cloned());
-    crate::anchor::seal(&mut next, key, relay::token(network_id, secret));
+    let open = crate::anchor::invite_tokens(network_id, invites);
+    crate::anchor::seal(&mut next, key, relay::token(network_id, secret), open);
     Ok(next)
 }
 

@@ -17,8 +17,9 @@
 
 pub use wired_core::relay;
 pub use wired_core::{
-    AnchorConfig, AnchorInfo, Builder, ErrorCode, Invite, Listener, Member, NetworkSecret, Node, PathKind, PeerInfo,
-    PublicKey, RelayInfo, RelayServe, RelayStatus, RemoteError, SecretKey, Stream, Task,
+    AnchorConfig, AnchorInfo, Builder, ErrorCode, ExposeOptions, Invite, InviteOptions, Listener, Member,
+    NetworkSecret, Node, PathKind, PeerInfo, PeerStatus, PendingInvite, Ping, PublicKey, RelayInfo, RelayServe,
+    RelayStatus, RemoteError, SecretKey, Status, Stream, Task,
     node::{parse_target, valid_name},
 };
 #[cfg(unix)]

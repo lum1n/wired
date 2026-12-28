@@ -497,6 +497,38 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
+    typealias FfiType = UInt64
+    typealias SwiftType = UInt64
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt64 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
+    typealias FfiType = Double
+    typealias SwiftType = Double
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Double {
+        return try lift(readDouble(&buf))
+    }
+
+    public static func write(_ value: Double, into buf: inout [UInt8]) {
+        writeDouble(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterBool : FfiConverter {
     typealias FfiType = Int8
     typealias SwiftType = Bool
@@ -743,7 +775,17 @@ public protocol WiredNodeProtocol: AnyObject, Sendable {
      */
     func approveAnchor(id: String) throws 
     
+    /**
+     * Root only: cancels a limited invite.
+     */
+    func cancelInvite(id: String) throws 
+    
     func close() async 
+    
+    /**
+     * Root only: an invite limited in uses and time. Revoking or rotating cancels it.
+     */
+    func createInvite(options: InviteOptions) throws  -> String
     
     /**
      * Opens a stream to `service@node`.
@@ -751,9 +793,10 @@ public protocol WiredNodeProtocol: AnyObject, Sendable {
     func dial(target: String) async throws  -> WiredStream
     
     /**
-     * Forwards streams for `service` to a local TCP address.
+     * Forwards streams for `service` to a local TCP address. For an HTTP/1.1 service,
+     * `http_identity` tells it who is calling, in Wired-Node, Wired-Node-Id and Wired-Tags headers.
      */
-    func expose(service: String, target: String, allow: [String]?) throws  -> WiredTask
+    func expose(service: String, target: String, allow: [String]?, httpIdentity: Bool) throws  -> WiredTask
     
     /**
      * Listens on a local TCP address and forwards to `service@node`.
@@ -767,12 +810,17 @@ public protocol WiredNodeProtocol: AnyObject, Sendable {
      */
     func invite()  -> String
     
+    /**
+     * Root only: the limited invites that can still be used.
+     */
+    func invites()  -> [PendingInvite]
+    
     func isAnchor()  -> Bool
     
     func isRoot()  -> Bool
     
     /**
-     * `allow`: node names that may connect; nil allows every member.
+     * `allow`: node names, or `tag:<tag>`, that may connect; nil allows every member.
      */
     func listen(service: String, allow: [String]?) throws  -> WiredListener
     
@@ -781,6 +829,11 @@ public protocol WiredNodeProtocol: AnyObject, Sendable {
     func name()  -> String
     
     func path(node: String)  -> PathKind?
+    
+    /**
+     * Times a round trip to `node`, connecting first if needed.
+     */
+    func ping(node: String) async throws  -> Ping
     
     func relays()  -> [RelayEntry]
     
@@ -798,6 +851,11 @@ public protocol WiredNodeProtocol: AnyObject, Sendable {
      * Root only: replaces the invite; returns the new one.
      */
     func rotateInvite() throws  -> String
+    
+    /**
+     * Root only: sets a node's tags, replacing the ones it has.
+     */
+    func setTags(node: String, tags: [String]) throws 
     
 }
 open class WiredNode: WiredNodeProtocol, @unchecked Sendable {
@@ -877,6 +935,18 @@ open func approveAnchor(id: String)throws   {try rustCallWithError(FfiConverterT
 }
 }
     
+    /**
+     * Root only: cancels a limited invite.
+     */
+open func cancelInvite(id: String)throws   {try rustCallWithError(FfiConverterTypeWiredError_lift) {
+        uniffiCallStatus in
+    uniffi_wired_swift_fn_method_wirednode_cancel_invite(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(id),uniffiCallStatus
+    )
+}
+}
+    
 open func close()async   {
     return
         try!  await uniffiRustCallAsync(
@@ -892,6 +962,19 @@ open func close()async   {
             errorHandler: nil
             
         )
+}
+    
+    /**
+     * Root only: an invite limited in uses and time. Revoking or rotating cancels it.
+     */
+open func createInvite(options: InviteOptions)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeWiredError_lift) {
+        uniffiCallStatus in
+    uniffi_wired_swift_fn_method_wirednode_create_invite(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeInviteOptions_lower(options),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -914,16 +997,18 @@ open func dial(target: String)async throws  -> WiredStream  {
 }
     
     /**
-     * Forwards streams for `service` to a local TCP address.
+     * Forwards streams for `service` to a local TCP address. For an HTTP/1.1 service,
+     * `http_identity` tells it who is calling, in Wired-Node, Wired-Node-Id and Wired-Tags headers.
      */
-open func expose(service: String, target: String, allow: [String]? = nil)throws  -> WiredTask  {
+open func expose(service: String, target: String, allow: [String]? = nil, httpIdentity: Bool = false)throws  -> WiredTask  {
     return try  FfiConverterTypeWiredTask_lift(try rustCallWithError(FfiConverterTypeWiredError_lift) {
         uniffiCallStatus in
     uniffi_wired_swift_fn_method_wirednode_expose(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(service),
         FfiConverterString.lower(target),
-        FfiConverterOptionSequenceString.lower(allow),uniffiCallStatus
+        FfiConverterOptionSequenceString.lower(allow),
+        FfiConverterBool.lower(httpIdentity),uniffiCallStatus
     )
 })
 }
@@ -968,6 +1053,18 @@ open func invite() -> String  {
 })
 }
     
+    /**
+     * Root only: the limited invites that can still be used.
+     */
+open func invites() -> [PendingInvite]  {
+    return try!  FfiConverterSequenceTypePendingInvite.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_wired_swift_fn_method_wirednode_invites(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
 open func isAnchor() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
@@ -987,7 +1084,7 @@ open func isRoot() -> Bool  {
 }
     
     /**
-     * `allow`: node names that may connect; nil allows every member.
+     * `allow`: node names, or `tag:<tag>`, that may connect; nil allows every member.
      */
 open func listen(service: String, allow: [String]? = nil)throws  -> WiredListener  {
     return try  FfiConverterTypeWiredListener_lift(try rustCallWithError(FfiConverterTypeWiredError_lift) {
@@ -1026,6 +1123,25 @@ open func path(node: String) -> PathKind?  {
         FfiConverterString.lower(node),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Times a round trip to `node`, connecting first if needed.
+     */
+open func ping(node: String)async throws  -> Ping  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_wired_swift_fn_method_wirednode_ping(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(node)
+                )
+            },
+            pollFunc: ffi_wired_swift_rust_future_poll_rust_buffer,
+            completeFunc: ffi_wired_swift_rust_future_complete_rust_buffer,
+            freeFunc: ffi_wired_swift_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePing_lift,
+            errorHandler: FfiConverterTypeWiredError_lift
+        )
 }
     
 open func relays() -> [RelayEntry]  {
@@ -1072,6 +1188,19 @@ open func rotateInvite()throws  -> String  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Root only: sets a node's tags, replacing the ones it has.
+     */
+open func setTags(node: String, tags: [String])throws   {try rustCallWithError(FfiConverterTypeWiredError_lift) {
+        uniffiCallStatus in
+    uniffi_wired_swift_fn_method_wirednode_set_tags(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(node),
+        FfiConverterSequenceString.lower(tags),uniffiCallStatus
+    )
+}
 }
     
 
@@ -1567,6 +1696,89 @@ public func FfiConverterTypeAnchorOptions_lower(_ value: AnchorOptions) -> RustB
 }
 
 
+/**
+ * Limits for an invite: by default one node, within a day.
+ */
+public struct InviteOptions: Equatable, Hashable {
+    public var uses: UInt32
+    /**
+     * Seconds it lasts.
+     */
+    public var expiresIn: UInt64
+    /**
+     * Only a node with this name can use it.
+     */
+    public var name: String?
+    /**
+     * Tags the nodes it adds get.
+     */
+    public var tags: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(uses: UInt32 = UInt32(1), 
+        /**
+         * Seconds it lasts.
+         */expiresIn: UInt64 = UInt64(86400), 
+        /**
+         * Only a node with this name can use it.
+         */name: String? = nil, 
+        /**
+         * Tags the nodes it adds get.
+         */tags: [String] = []) {
+        self.uses = uses
+        self.expiresIn = expiresIn
+        self.name = name
+        self.tags = tags
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension InviteOptions: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeInviteOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> InviteOptions {
+        return
+            try InviteOptions(
+                uses: FfiConverterUInt32.read(from: &buf), 
+                expiresIn: FfiConverterUInt64.read(from: &buf), 
+                name: FfiConverterOptionString.read(from: &buf), 
+                tags: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: InviteOptions, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.uses, into: &buf)
+        FfiConverterUInt64.write(value.expiresIn, into: &buf)
+        FfiConverterOptionString.write(value.name, into: &buf)
+        FfiConverterSequenceString.write(value.tags, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeInviteOptions_lift(_ buf: RustBuffer) throws -> InviteOptions {
+    return try FfiConverterTypeInviteOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeInviteOptions_lower(_ value: InviteOptions) -> RustBuffer {
+    return FfiConverterTypeInviteOptions.lower(value)
+}
+
+
 public struct JoinOptions: Equatable, Hashable {
     public var name: String
     /**
@@ -1659,13 +1871,15 @@ public struct MemberInfo: Equatable, Hashable {
     public var name: String
     public var id: String
     public var anchor: Bool
+    public var tags: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(name: String, id: String, anchor: Bool) {
+    public init(name: String, id: String, anchor: Bool, tags: [String]) {
         self.name = name
         self.id = id
         self.anchor = anchor
+        self.tags = tags
     }
 
     
@@ -1686,7 +1900,8 @@ public struct FfiConverterTypeMemberInfo: FfiConverterRustBuffer {
             try MemberInfo(
                 name: FfiConverterString.read(from: &buf), 
                 id: FfiConverterString.read(from: &buf), 
-                anchor: FfiConverterBool.read(from: &buf)
+                anchor: FfiConverterBool.read(from: &buf), 
+                tags: FfiConverterSequenceString.read(from: &buf)
         )
     }
 
@@ -1694,6 +1909,7 @@ public struct FfiConverterTypeMemberInfo: FfiConverterRustBuffer {
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterString.write(value.id, into: &buf)
         FfiConverterBool.write(value.anchor, into: &buf)
+        FfiConverterSequenceString.write(value.tags, into: &buf)
     }
 }
 
@@ -1710,6 +1926,144 @@ public func FfiConverterTypeMemberInfo_lift(_ buf: RustBuffer) throws -> MemberI
 #endif
 public func FfiConverterTypeMemberInfo_lower(_ value: MemberInfo) -> RustBuffer {
     return FfiConverterTypeMemberInfo.lower(value)
+}
+
+
+public struct PendingInvite: Equatable, Hashable {
+    /**
+     * For `cancelInvite`; not a secret.
+     */
+    public var id: String
+    public var uses: UInt32
+    /**
+     * Unix seconds.
+     */
+    public var expires: UInt64
+    public var name: String?
+    public var tags: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * For `cancelInvite`; not a secret.
+         */id: String, uses: UInt32, 
+        /**
+         * Unix seconds.
+         */expires: UInt64, name: String?, tags: [String]) {
+        self.id = id
+        self.uses = uses
+        self.expires = expires
+        self.name = name
+        self.tags = tags
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PendingInvite: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePendingInvite: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PendingInvite {
+        return
+            try PendingInvite(
+                id: FfiConverterString.read(from: &buf), 
+                uses: FfiConverterUInt32.read(from: &buf), 
+                expires: FfiConverterUInt64.read(from: &buf), 
+                name: FfiConverterOptionString.read(from: &buf), 
+                tags: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PendingInvite, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterUInt32.write(value.uses, into: &buf)
+        FfiConverterUInt64.write(value.expires, into: &buf)
+        FfiConverterOptionString.write(value.name, into: &buf)
+        FfiConverterSequenceString.write(value.tags, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePendingInvite_lift(_ buf: RustBuffer) throws -> PendingInvite {
+    return try FfiConverterTypePendingInvite.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePendingInvite_lower(_ value: PendingInvite) -> RustBuffer {
+    return FfiConverterTypePendingInvite.lower(value)
+}
+
+
+public struct Ping: Equatable, Hashable {
+    /**
+     * Seconds.
+     */
+    public var rtt: Double
+    public var path: PathKind?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Seconds.
+         */rtt: Double, path: PathKind?) {
+        self.rtt = rtt
+        self.path = path
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension Ping: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePing: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Ping {
+        return
+            try Ping(
+                rtt: FfiConverterDouble.read(from: &buf), 
+                path: FfiConverterOptionTypePathKind.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: Ping, into buf: inout [UInt8]) {
+        FfiConverterDouble.write(value.rtt, into: &buf)
+        FfiConverterOptionTypePathKind.write(value.path, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePing_lift(_ buf: RustBuffer) throws -> Ping {
+    return try FfiConverterTypePing.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePing_lower(_ value: Ping) -> RustBuffer {
+    return FfiConverterTypePing.lower(value)
 }
 
 
@@ -2080,6 +2434,31 @@ fileprivate struct FfiConverterSequenceTypeMemberInfo: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypePendingInvite: FfiConverterRustBuffer {
+    typealias SwiftType = [PendingInvite]
+
+    public static func write(_ value: [PendingInvite], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePendingInvite.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PendingInvite] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PendingInvite]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePendingInvite.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeRelayEntry: FfiConverterRustBuffer {
     typealias SwiftType = [RelayEntry]
 
@@ -2217,13 +2596,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_wired_swift_checksum_method_wirednode_approve_anchor() != 9547) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_wired_swift_checksum_method_wirednode_cancel_invite() != 4717) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_wired_swift_checksum_method_wirednode_close() != 7758) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_wired_swift_checksum_method_wirednode_create_invite() != 60080) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wired_swift_checksum_method_wirednode_dial() != 4370) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_wired_swift_checksum_method_wirednode_expose() != 57867) {
+    if (uniffi_wired_swift_checksum_method_wirednode_expose() != 4049) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wired_swift_checksum_method_wirednode_forward() != 55419) {
@@ -2235,13 +2620,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_wired_swift_checksum_method_wirednode_invite() != 51516) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_wired_swift_checksum_method_wirednode_invites() != 18018) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_wired_swift_checksum_method_wirednode_is_anchor() != 32441) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wired_swift_checksum_method_wirednode_is_root() != 7062) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_wired_swift_checksum_method_wirednode_listen() != 28140) {
+    if (uniffi_wired_swift_checksum_method_wirednode_listen() != 33936) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wired_swift_checksum_method_wirednode_members() != 3365) {
@@ -2251,6 +2639,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wired_swift_checksum_method_wirednode_path() != 21105) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_wired_swift_checksum_method_wirednode_ping() != 3553) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wired_swift_checksum_method_wirednode_relays() != 34778) {
@@ -2263,6 +2654,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wired_swift_checksum_method_wirednode_rotate_invite() != 52446) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_wired_swift_checksum_method_wirednode_set_tags() != 28369) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wired_swift_checksum_method_wiredstream_finish() != 44434) {

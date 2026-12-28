@@ -1,0 +1,42 @@
+# Install:
+#   sudo useradd --system --home-dir /var/lib/wired --shell /usr/sbin/nologin wired
+#   sudo install -m 755 wired /usr/local/bin/
+#   sudo install -d -m 750 -g wired /etc/wired   # put wired.toml and the invite here
+#   sudo cp wired.service /etc/systemd/system/
+#
+# A new network has to be created by hand, once, before the first start (then press Ctrl-C):
+#   sudo install -d -m 700 -o wired -g wired /var/lib/wired
+#   sudo -u wired WIRED_STATE_DIR=/var/lib/wired wired run --config /etc/wired/wired.toml --new
+#
+# Then: sudo systemctl enable --now wired
+# Admin commands: sudo -u wired WIRED_STATE_DIR=/var/lib/wired wired status
+
+[Unit]
+Description=Wired node
+Documentation=https://github.com/lum1n/wired
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=wired
+Group=wired
+StateDirectory=wired
+StateDirectoryMode=0700
+Environment=WIRED_STATE_DIR=/var/lib/wired
+ExecStart=/usr/local/bin/wired run --config /etc/wired/wired.toml
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -109,6 +109,50 @@ pub struct MemberInfo {
     pub name: String,
     pub id: String,
     pub anchor: bool,
+    pub tags: Vec<String>,
+}
+
+/// Limits for an invite: by default one node, within a day.
+#[derive(uniffi::Record)]
+pub struct InviteOptions {
+    #[uniffi(default = 1)]
+    pub uses: u32,
+    /// Seconds it lasts.
+    #[uniffi(default = 86400)]
+    pub expires_in: u64,
+    /// Only a node with this name can use it.
+    #[uniffi(default = None)]
+    pub name: Option<String>,
+    /// Tags the nodes it adds get.
+    #[uniffi(default = [])]
+    pub tags: Vec<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct PendingInvite {
+    /// For `cancelInvite`; not a secret.
+    pub id: String,
+    pub uses: u32,
+    /// Unix seconds.
+    pub expires: u64,
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct Ping {
+    /// Seconds.
+    pub rtt: f64,
+    pub path: Option<PathKind>,
+}
+
+impl From<wired::PathKind> for PathKind {
+    fn from(p: wired::PathKind) -> Self {
+        match p {
+            wired::PathKind::Direct => Self::Direct,
+            wired::PathKind::Relay => Self::Relay,
+        }
+    }
 }
 
 fn common(mut b: wired::Builder, state_dir: Option<String>, ephemeral: bool) -> wired::Builder {
@@ -198,7 +242,7 @@ impl WiredNode {
         self.node
             .members()
             .into_iter()
-            .map(|m| MemberInfo { name: m.name, id: m.id.to_string(), anchor: m.anchor })
+            .map(|m| MemberInfo { name: m.name, id: m.id.to_string(), anchor: m.anchor, tags: m.tags })
             .collect()
     }
 
@@ -226,6 +270,32 @@ impl WiredNode {
         Ok(self.node.rotate_invite()?)
     }
 
+    /// Root only: an invite limited in uses and time. Revoking or rotating cancels it.
+    pub fn create_invite(&self, options: InviteOptions) -> Res<String> {
+        Ok(self.node.create_invite(wired::InviteOptions {
+            uses: options.uses,
+            expires_in: std::time::Duration::from_secs(options.expires_in),
+            name: options.name,
+            tags: options.tags.into_iter().collect(),
+        })?)
+    }
+
+    /// Root only: the limited invites that can still be used.
+    pub fn invites(&self) -> Vec<PendingInvite> {
+        let open = self.node.invites().into_iter();
+        open.map(|i| PendingInvite { id: i.id, uses: i.uses, expires: i.expires, name: i.name, tags: i.tags }).collect()
+    }
+
+    /// Root only: cancels a limited invite.
+    pub fn cancel_invite(&self, id: String) -> Res<()> {
+        Ok(self.node.cancel_invite(&id)?)
+    }
+
+    /// Root only: sets a node's tags, replacing the ones it has.
+    pub fn set_tags(&self, node: String, tags: Vec<String>) -> Res<()> {
+        Ok(self.node.set_tags(&node, tags)?)
+    }
+
     /// Root only: lets the replica anchor with this id join.
     pub fn approve_anchor(&self, id: String) -> Res<()> {
         let id = id.parse::<wired::PublicKey>().map_err(|e| WiredError::Failed { message: e.to_string() })?;
@@ -237,7 +307,7 @@ impl WiredNode {
         Ok(WiredStream::new(self.node.dial(&target).await?))
     }
 
-    /// `allow`: node names that may connect; nil allows every member.
+    /// `allow`: node names, or `tag:<tag>`, that may connect; nil allows every member.
     #[uniffi::method(default(allow = None))]
     pub fn listen(&self, service: String, allow: Option<Vec<String>>) -> Res<Arc<WiredListener>> {
         let ln = match allow {
@@ -247,13 +317,17 @@ impl WiredNode {
         Ok(Arc::new(WiredListener { ln: Mutex::new(Some(ln)), closed: Notify::new() }))
     }
 
-    /// Forwards streams for `service` to a local TCP address.
-    #[uniffi::method(default(allow = None))]
-    pub fn expose(&self, service: String, target: String, allow: Option<Vec<String>>) -> Res<Arc<WiredTask>> {
-        let task = match allow {
-            Some(a) => self.node.expose_allow(&service, target, a)?,
-            None => self.node.expose(&service, target)?,
-        };
+    /// Forwards streams for `service` to a local TCP address. For an HTTP/1.1 service,
+    /// `http_identity` tells it who is calling, in Wired-Node, Wired-Node-Id and Wired-Tags headers.
+    #[uniffi::method(default(allow = None, http_identity = false))]
+    pub fn expose(
+        &self,
+        service: String,
+        target: String,
+        allow: Option<Vec<String>>,
+        http_identity: bool,
+    ) -> Res<Arc<WiredTask>> {
+        let task = self.node.expose_with(&service, target, wired::ExposeOptions { allow, http_identity })?;
         Ok(Arc::new(WiredTask { local_addr: None, task: std::sync::Mutex::new(Some(task)) }))
     }
 
@@ -265,10 +339,13 @@ impl WiredNode {
     }
 
     pub fn path(&self, node: String) -> Option<PathKind> {
-        self.node.path(&node).map(|p| match p {
-            wired::PathKind::Direct => PathKind::Direct,
-            wired::PathKind::Relay => PathKind::Relay,
-        })
+        self.node.path(&node).map(Into::into)
+    }
+
+    /// Times a round trip to `node`, connecting first if needed.
+    pub async fn ping(&self, node: String) -> Res<Ping> {
+        let p = self.node.ping(&node).await?;
+        Ok(Ping { rtt: p.rtt.as_secs_f64(), path: p.path.map(Into::into) })
     }
 
     pub async fn close(&self) {

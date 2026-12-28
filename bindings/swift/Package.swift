@@ -28,7 +28,14 @@ let package = Package(
     products: [.library(name: "Wired", targets: ["Wired"])],
     targets: [
         ffi,
-        .target(name: "Wired", dependencies: ["WiredFFI"], path: "Sources/Wired"),
+        .target(
+            name: "Wired", dependencies: ["WiredFFI"], path: "Sources/Wired",
+            // Here too: a binary target (the xcframework) can't ask for them itself.
+            linkerSettings: [
+                .linkedFramework("Security", .when(platforms: [.macOS, .iOS])),
+                .linkedFramework("SystemConfiguration", .when(platforms: [.macOS, .iOS])),
+            ]
+        ),
         .executableTarget(name: "wired-echo", dependencies: ["Wired"], path: "Sources/WiredEcho"),
         .testTarget(name: "WiredTests", dependencies: ["Wired"], path: "Tests/WiredTests"),
     ]

@@ -15,12 +15,9 @@ use std::{
 
 use hyper::{Request, Response, StatusCode, body::Incoming, server::conn::http1, service::Service};
 use hyper_util::rt::TokioIo;
-use iroh_relay::{
-    http::{RELAY_PATH, RELAY_PROBE_PATH},
-    server::{
-        http_server::{BytesBody, HyperError, RelayService, RelayServiceWithNotify},
-        streams::MaybeTlsStream,
-    },
+use iroh_relay::server::{
+    http_server::{BytesBody, HyperError, RelayService, RelayServiceWithNotify},
+    streams::MaybeTlsStream,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -30,6 +27,9 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tracing::debug;
 
+/// Where clients connect and measure latency. Relay URLs are origins, so these are never under a prefix.
+const RELAY_PATH: &str = "/relay";
+const PING_PATH: &str = "/ping";
 /// How long a connection has to become an admitted relay client.
 pub(super) const ADMIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections that may be waiting to be admitted at once. Others are dropped on accept.
@@ -148,7 +148,7 @@ impl Service<Request<Incoming>> for Routes {
     type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
 
     fn call(&self, req: Request<Incoming>) -> Self::Future {
-        if req.uri().path() == RELAY_PROBE_PATH {
+        if req.uri().path() == PING_PATH {
             let empty: BytesBody = Box::new(http_body_util::Full::new(hyper::body::Bytes::new()));
             let res = Response::builder().status(StatusCode::OK).header("Access-Control-Allow-Origin", "*").body(empty);
             return std::future::ready(res.map_err(Into::into));
