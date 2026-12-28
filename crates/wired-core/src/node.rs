@@ -736,19 +736,17 @@ impl Inner {
         let _saving = self.saving.lock().unwrap();
         let snapshot = (*self.snapshot()).clone();
         match &self.anchor {
-            Some(a) => state::save_anchor(
-                dir,
-                &AnchorDisk {
-                    network_id: self.network_id,
-                    root: *self.root.as_bytes(),
-                    secret: self.secret.read().unwrap().clone(),
-                    snapshot,
-                    approved: a.approved.lock().unwrap().clone(),
-                    cert: if self.is_root() { None } else { self.cert.read().unwrap().clone() },
-                    invites: a.invites.lock().unwrap().clone(),
-                },
-            )
-            .and_then(|()| state::save_invite(dir, &self.invite().encode())),
+            Some(a) => {
+                // One lock at a time. Guards taken inside a larger expression are held until it
+                // ends, and holding one while taking `snap` deadlocks with `update_snapshot`.
+                let secret = self.secret.read().unwrap().clone();
+                let approved = a.approved.lock().unwrap().clone();
+                let cert = if self.is_root() { None } else { self.cert.read().unwrap().clone() };
+                let invites = a.invites.lock().unwrap().clone();
+                let (network_id, root) = (self.network_id, *self.root.as_bytes());
+                state::save_anchor(dir, &AnchorDisk { network_id, root, secret, snapshot, approved, cert, invites })?;
+                state::save_invite(dir, &self.invite().encode())
+            }
             None => match self.cert.read().unwrap().clone() {
                 Some(cert) => state::save_member(
                     dir,
