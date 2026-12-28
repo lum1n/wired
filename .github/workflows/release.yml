@@ -10,6 +10,15 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Releases a tag whose run failed for a reason outside it, with this branch's workflow.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag, such as v0.3.0
+        required: true
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -20,12 +29,14 @@ jobs:
             platform: linux-x64
           - runner: ubuntu-22.04-arm
             platform: linux-arm64
-          - runner: macos-14
+          - runner: macos-15
             platform: darwin-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v7
         with:
@@ -40,7 +51,7 @@ jobs:
           cargo build --release -p wired-cli -p wired-ffi
       - name: Package
         run: |
-          version=${GITHUB_REF_NAME#v}
+          version=${TAG#v}
           mkdir -p out stage/wired-node
           cp bindings/node/index.js bindings/node/index.d.ts bindings/node/package.json bindings/node/wired.*.node stage/wired-node/
           tar -czf "out/wired-node-$version-${{ matrix.platform }}.tar.gz" -C stage wired-node
@@ -79,10 +90,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
-          gh release create "$GITHUB_REF_NAME" $pre --repo "$GITHUB_REPOSITORY" --generate-notes out/*
+          case "$TAG" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$TAG" $pre --verify-tag --repo "$GITHUB_REPOSITORY" --generate-notes out/*
       - name: Tag the Go module
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/bindings/go/$GITHUB_REF_NAME" -f "sha=$GITHUB_SHA"
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/bindings/go/$TAG" -f "sha=$sha"
