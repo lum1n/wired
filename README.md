@@ -117,12 +117,12 @@ If your app already owns the HTTPS port, forward just those two paths. In Node: 
 
 On an anchor, `wired status` shows whether it is connected to its home relay, the relay others reach it through, and why not if it isn't. It talks to the admin socket (see [Access control](#access-control)), so it doesn't work on members.
 
-The relay admits only this network's nodes (it checks a token derived from the network, and refuses revoked keys). It only ever sees ciphertext.
+The relay admits only this network's nodes: members by their key, and new nodes by a token derived from the current join secret. It refuses revoked keys. It only ever sees ciphertext.
 
 ## Access control
 
 - Restrict a service to named nodes with `--allow api=vps,desktop` on the CLI, or `listen_allow` / `expose_allow` in the library. Names are bound to keys by certificates and are unique in the network.
-- `wired members` lists the network's nodes. `wired invite` prints the current invite again, and `wired relays` lists the network's relays.
+- `wired members` lists the network's nodes. `wired invite` prints the current invite again, and `wired relays` lists the network's relays. `wired relay remove <url>` stops listing one.
 - `wired revoke <name>` removes a node now. Every node drops its connections to it within moments. The join secret rotates, so the command prints a new invite; existing members are unaffected (even one that was offline past its 24-hour certificate renews with its key, not the secret), and the revoked node can't rejoin under any key.
 - `wired rotate` replaces a leaked invite without revoking anyone.
 
@@ -149,7 +149,7 @@ wired approve <vps2-id>
 
 A replica can't be promoted to root. Replicas never hold the root key, and every invite, certificate and member pins that key, so there is nothing to hand over. Without the key, the network keeps running only as long as the replicas' anchor certificates last: 15 to 30 days after the root disappears. Members renew at replicas until then.
 
-- **From a backup.** Restore the directory and run `wired anchor` with the same `--name`. Only `<name>.key` is irreplaceable. It never changes, so one copy of it is enough. `anchor/state` holds the members, revocations, approvals and join secret, so a stale copy loses whatever changed after it was taken. Back it up again after each `revoke`, `rotate`, `approve` and new join. A stale copy is worse than it looks: members and replicas ignore a restored root's updates as older than the state they already hold, until the root has made as many changes as it missed. Until then, a revocation you redo there doesn't reach them.
+- **From a backup.** Restore the directory and run `wired anchor` with the same `--name`. Only `<name>.key` is irreplaceable. It never changes, so one copy of it is enough. `anchor/state` holds the members, revocations, approvals and join secret, so a stale copy loses whatever changed after it was taken. Back it up again after each `revoke`, `rotate`, `approve` and new join. As it starts, the root asks the replicas listed in its saved state for theirs, and carries on from the newest one it signed. Approvals of replicas that hadn't joined yet still need redoing. If no replica answers within 5 seconds, the stale copy replaces what the network has: nodes that joined later have to join again, and revocations and invite rotations made since are undone, so redo them.
 - **Without a backup.** Start a new network: run `wired anchor` with an empty state directory, which prints a new invite. Restart every member and replica with that invite, and approve the replicas again. Keys and names can stay the same. Each node ignores its cached state for the old network.
 
 Don't run `wired anchor` on an empty state directory if you meant to restore. It quietly creates a new network.
@@ -159,7 +159,7 @@ Don't run `wired anchor` on an empty state directory if you meant to restore. It
 - The **invite is a credential**: it can add new nodes until the secret is rotated. Treat it like a password.
 - A new key joins by proving it knows the secret with an HMAC bound to the TLS session. The secret itself never goes over the wire. After that, the key itself is the identity.
 - Anchors give members 24-hour certificates that bind a name to a key. Certificates chain to the root key, and every node checks them before opening any service stream.
-- Revocations reach every connected node at once. A node cut off from all anchors catches up when it reconnects. Even then, a revoked node's certificate expires within 24 hours, and connections close when the peer's certificate expires.
+- Revocations reach every connected node at once. A node cut off from all anchors catches up when it reconnects. Even then, a revoked node's certificate expires within 24 hours (a replica's within 30 days), and connections close when the peer's certificate expires.
 - Members cache their certificate and the network state, so they start even when no anchor is reachable, until that certificate expires.
 - Keys and state live in `$XDG_CONFIG_HOME/wired` (mode 0600/0700).
 

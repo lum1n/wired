@@ -60,7 +60,7 @@ Relay URLs are origins (`https://host[:port]`, or `http://` for testing) of at m
 
 ## Framing
 
-All control messages are frames: a u32 big-endian length (at most 1 MiB) followed by the postcard encoding of the message. See `crates/wired-core/src/proto.rs`.
+All control messages are frames: a u32 big-endian length (at most 1 MiB) followed by the postcard encoding of the message. The first frame on a connection, from a peer that hasn't authenticated yet, is at most 64 KiB. See `crates/wired-core/src/proto.rs`.
 
 Every QUIC bidirectional stream starts with one `Open` frame from the side that opened it. The accepting side answers with one `Reply` frame. For `Watch`, the reply is a sequence of frames: one `State`, then `Delta`s.
 
@@ -133,6 +133,7 @@ sig = Ed25519_sign(root_key, "wired/1 snapshot" ‖ postcard(snapshot with secre
   - `members_set` holds the names that were added or whose key changed. `anchors` and `relays` are the full lists, sent only when they changed, as is `relay_token`.
   - `sig` is the root's signature on the snapshot at `to`.
   - The watcher applies a delta to the state of the previous frame *on this stream*, which can be older than the state it holds. It then handles the result like a full snapshot, signature check included. A delta whose `from` doesn't match is a protocol error: the watcher drops the session and reconnects.
+- An anchor serves at most 4 `Watch` streams per peer at once, and refuses more with `Protocol`.
 - `secret` is sent only to anchors, so replicas can hand out current invites. Members receive `None`. Each frame carries the current value.
 - A node takes a snapshot only if `sig` verifies under the root key and `version` is higher than the one it has. Anything else is ignored.
 - Each member and replica keeps one Watch session open:
@@ -167,7 +168,7 @@ Revoking a node on the root does the following:
 Existing members keep working. A registered key renews without a proof, so a member that was offline past its certificate rejoins with the old invite. The old invite can no longer add nodes, and the revoked node can't rejoin under any key.
 
 Limits:
-- A node that is cut off from every anchor learns of a revocation when it reconnects. Until then, the revoked node's certificate expires within 24 hours anyway, and its connections close then.
+- A node that is cut off from every anchor learns of a revocation when it reconnects. Until then, the revoked node's certificate expires within 24 hours anyway (a replica's within 30 days), and its connections close then.
 - A member attached to a revoked replica learns of the revocation within 5 minutes, when it moves back to the root.
 
 ## Replicas
@@ -181,7 +182,7 @@ Limits:
 A replica can't become the root. Only the root holds the root key, and invites, certificates and every node's trust all name it. With the root key gone, nothing can issue anchor certificates. Replicas renew at the root once less than half their lifetime is left, so their certificates run out 15 to 30 days after the root's last renewal. Member certificates they issued stop verifying at the same time.
 
 Recovery is one of these:
-- **Restore the root's state directory.** The key (`<name>.key`) never changes. `anchor/state` does, and nodes apply a snapshot only if its `version` is higher than theirs. A root restored from a stale copy has a lower `version` than the network, so its updates are ignored until it has made as many changes as it missed.
+- **Restore the root's state directory.** The key (`<name>.key`) never changes. `anchor/state` does. A root restored from a stale copy catches up from the other anchors listed in it (see Network state). If none answers, it publishes the stale state at a `version` taken from its clock, so nodes apply it: joins, revocations and rotations made since the copy are lost and have to be redone.
 - **Start a new network** with a new root key and `network_id`, and have every node join again with its invite. Nodes ignore cached state for another `network_id` or root.
 
 ## Errors
