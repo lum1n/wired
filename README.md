@@ -125,7 +125,7 @@ If your app already owns the HTTPS port, forward just those two paths. In Node: 
 
 `wired status` shows whether a node is connected to its home relay, the relay others reach it through, and why not if it isn't. On a member it shows the anchor the member is in session with, too.
 
-The relay admits only this network's nodes (it checks a token derived from the network, and refuses revoked keys). It only ever sees ciphertext.
+The relay admits only this network's nodes: members by their key, and new nodes by a token derived from the current join secret or from an open limited invite. It refuses revoked keys. It only ever sees ciphertext.
 
 ## Invites
 
@@ -144,7 +144,7 @@ wired invites                                  # the ones still open; --cancel <
 - Restrict a service to named nodes with `--allow api=vps,desktop` on the CLI, or `listen_allow` / `expose_allow` in the library. Names are bound to keys by certificates and are unique in the network.
 - Allowlists also take tags: `--allow api=tag:backend`. Set them on the root with `wired tag laptop backend ci` (this replaces the tags the node has; `--clear` removes them) or with an invite's `--tag`. The root signs them, so no other node can change them. A change applies to new streams, not ones already open.
 - `--http-identity api` tells an exposed HTTP/1.1 service who is calling, in the request headers `Wired-Node`, `Wired-Node-Id` and `Wired-Tags`. Any the caller sends are removed. Let the service listen on loopback only: whoever reaches it some other way can set them.
-- `wired members` lists the network's nodes. `wired relays` lists the network's relays.
+- `wired members` lists the network's nodes. `wired relays` lists the network's relays, and `wired relay remove <url>` stops listing one.
 - `wired revoke <name>` removes a node now. Every node drops its connections to it within moments. The join secret rotates, so the command prints a new invite; existing members are unaffected (even one that was offline past its 24-hour certificate renews with its key, not the secret), and the revoked node can't rejoin under any key.
 - `wired rotate` replaces a leaked invite without revoking anyone.
 
@@ -173,7 +173,7 @@ wired approve <vps2-id>
 
 A replica can't be promoted to root. Replicas never hold the root key, and every invite, certificate and member pins that key, so there is nothing to hand over. Without the key, the network keeps running only as long as the replicas' anchor certificates last: 15 to 30 days after the root disappears. Members renew at replicas until then.
 
-- **From a backup.** Run `wired restore <file>`, then `wired anchor` with the same `--name`. A copy of the state directory works as well. Only the key is irreplaceable, and it never changes. The rest is the members, tags, open invites, revocations, approvals and join secret, which a stale backup has as they were. With a replica running, the root catches up from it when it starts, but not on approvals that were not used yet. Without one, whatever changed since is lost, revocations included, so make a new backup after each change.
+- **From a backup.** Run `wired restore <file>`, then `wired anchor` with the same `--name`. A copy of the state directory works as well. Only the key is irreplaceable, and it never changes. The rest is the members, tags, open invites, revocations, approvals and join secret, which a stale backup has as they were. With a replica running, the root catches up from it when it starts, but not on approvals that were not used yet. If none answers within 5 seconds, the backup replaces what the network has: nodes that joined since have to join again, and revocations and invite rotations made since are undone, so redo them. Make a new backup after each change.
 - **Without a backup.** Start a new network: run `wired anchor --new` with an empty state directory, which prints a new invite. Restart every member and replica with that invite, and approve the replicas again. Keys and names can stay the same. Each node ignores its cached state for the old network.
 
 ## Security model
@@ -181,7 +181,7 @@ A replica can't be promoted to root. Replicas never hold the root key, and every
 - The **invite is a credential**: the network's own can add new nodes until the secret is rotated. Treat it like a password. A limited invite has a secret of its own, and the root counts its uses.
 - A new key joins by proving it knows the secret with an HMAC bound to the TLS session. The secret itself never goes over the wire. After that, the key itself is the identity.
 - Anchors give members 24-hour certificates that bind a name to a key. Certificates chain to the root key, and every node checks them before opening any service stream.
-- Revocations reach every connected node at once. A node cut off from all anchors catches up when it reconnects. Even then, a revoked node's certificate expires within 24 hours, and connections close when the peer's certificate expires.
+- Revocations reach every connected node at once. A node cut off from all anchors catches up when it reconnects. Even then, a revoked node's certificate expires within 24 hours (a replica's within 30 days), and connections close when the peer's certificate expires.
 - Members cache their certificate and the network state, so they start even when no anchor is reachable, until that certificate expires.
 - Keys and state live in `$XDG_CONFIG_HOME/wired` (mode 0600/0700).
 
