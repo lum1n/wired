@@ -4,6 +4,8 @@ on:
   push:
     branches: [master]
   pull_request:
+  schedule:
+    - cron: "17 6 * * 1" # new advisories, without waiting for a push
 
 jobs:
   rust:
@@ -43,3 +45,52 @@ jobs:
           ./scripts/build.sh
           go vet ./...
           go test -race ./...
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false # the binding has no dependencies
+      - name: CLI
+        run: tests/interop/cli.sh
+      - name: NAT traversal
+        run: |
+          sudo apt-get update && sudo apt-get install -y nftables iproute2
+          # The test runs in its own user namespace, which Ubuntu 24.04 otherwise denies.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          tests/interop/nat.sh
+      - name: Every language to every other
+        run: tests/interop/matrix.sh
+      - name: Swift
+        run: cd bindings/swift && swift test
+      - name: Generated Swift bindings are committed
+        run: git diff --exit-code bindings/swift/Sources
+
+  swift-macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: bindings/swift/scripts/xcframework.sh
+      - run: cd bindings/swift && WIRED_XCFRAMEWORK=1 swift test

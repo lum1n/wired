@@ -23,7 +23,7 @@ Each [release](https://github.com/lum1n/wired/releases) has, for Linux x64/arm64
 On a VPS with a public IP, start the anchor (it serves a relay too) and forward a local port to the laptop's service:
 
 ```sh
-wired anchor --name vps --forward 127.0.0.1:9000=api@laptop   # prints an invite: wired1…
+wired anchor --new --name vps --forward 127.0.0.1:9000=api@laptop   # prints an invite: wired1…
 ```
 
 On your laptop (behind NAT, nothing open inbound), expose a local HTTP server:
@@ -41,7 +41,15 @@ curl http://127.0.0.1:9000/
 
 Want only the VPS to reach it? Add `--allow api=vps`.
 
+`--new` creates the network; leave it out when you start the anchor again. The laptop needs the invite only the first time. For handing to someone else, `wired invite --for laptop` makes a safer one (see [Invites](#invites)).
+
+Something not working? `wired status` shows how the local node is doing, and `wired ping laptop` whether you reach another one, directly or through a relay.
+
 The anchor needs **UDP 7443** (peers), **TCP 7443** (relay) and **UDP 7842** (address discovery) open. If the VPS's public IP isn't on its network interface (common on AWS and GCP), pass `--public-host <ip-or-dns>`.
+
+## Running it as a service
+
+`wired run --config wired.toml` takes everything from a file. [`contrib/wired.toml`](contrib/wired.toml) shows all there is to set, and [`contrib/wired.service`](contrib/wired.service) is a systemd unit with its install steps. SIGTERM and Ctrl-C both shut down cleanly.
 
 ## Embedding (Rust)
 
@@ -104,7 +112,7 @@ The anchor doesn't have to be reachable. Run it on your laptop without a relay, 
 
 ```sh
 # laptop (root, behind NAT)
-wired anchor --name home --no-relay
+wired anchor --new --name home --no-relay
 
 # tell the network about the VM's relay before the VM joins through it
 wired relay add https://robin.exe.xyz
@@ -115,18 +123,34 @@ wired join --name robin --relay-url https://robin.exe.xyz --relay-bind 127.0.0.1
 
 If your app already owns the HTTPS port, forward just those two paths. In Node: `relayProxy('127.0.0.1:8790')` gives `matches`, `request` and `upgrade` handlers for an `http.Server`.
 
-On an anchor, `wired status` shows whether it is connected to its home relay, the relay others reach it through, and why not if it isn't. It talks to the admin socket (see [Access control](#access-control)), so it doesn't work on members.
+`wired status` shows whether a node is connected to its home relay, the relay others reach it through, and why not if it isn't. On a member it shows the anchor the member is in session with, too.
 
 The relay admits only this network's nodes (it checks a token derived from the network, and refuses revoked keys). It only ever sees ciphertext.
+
+## Invites
+
+`wired invite` prints the network's own invite. It adds any number of nodes until it is rotated, so keep it to yourself. For anyone or anything else, make a limited one on the root:
+
+```sh
+wired invite --for laptop                      # one node, only as "laptop", within 24 hours
+wired invite --uses 5 --expires 7d --tag ci    # five nodes, which get the tag "ci"
+wired invites                                  # the ones still open; --cancel <id> closes one
+```
+
+`wired revoke` and `wired rotate` cancel every open invite.
 
 ## Access control
 
 - Restrict a service to named nodes with `--allow api=vps,desktop` on the CLI, or `listen_allow` / `expose_allow` in the library. Names are bound to keys by certificates and are unique in the network.
-- `wired members` lists the network's nodes. `wired invite` prints the current invite again, and `wired relays` lists the network's relays.
+- Allowlists also take tags: `--allow api=tag:backend`. Set them on the root with `wired tag laptop backend ci` (this replaces the tags the node has; `--clear` removes them) or with an invite's `--tag`. The root signs them, so no other node can change them. A change applies to new streams, not ones already open.
+- `--http-identity api` tells an exposed HTTP/1.1 service who is calling, in the request headers `Wired-Node`, `Wired-Node-Id` and `Wired-Tags`. Any the caller sends are removed. Let the service listen on loopback only: whoever reaches it some other way can set them.
+- `wired members` lists the network's nodes. `wired relays` lists the network's relays.
 - `wired revoke <name>` removes a node now. Every node drops its connections to it within moments. The join secret rotates, so the command prints a new invite; existing members are unaffected (even one that was offline past its 24-hour certificate renews with its key, not the secret), and the revoked node can't rejoin under any key.
 - `wired rotate` replaces a leaked invite without revoking anyone.
 
-Admin commands talk to the running anchor through a local socket in its state directory, so only the user running the anchor can use them.
+If a command says that saving failed, the change is in effect but a restart may lose it: fix the state directory, then do as the message says.
+
+Commands talk to the running node through a local socket in its state directory, so only the user running the node can use them. Those that change the network work only on the root.
 
 ## More than one anchor
 
@@ -143,20 +167,18 @@ wired approve <vps2-id>
 - Replicas serve a relay, renew certificates and push updates.
 - Invites issued after a replica joins list it, and members learn about it automatically.
 - If the root is down, the network keeps running: members renew at a replica and peers still verify each other. Only new joins, revocations and approvals wait for the root.
-- Back up the root's state directory (`~/.config/wired`). It holds the network's root key.
+- Back up the root with `wired backup <file>`. The file holds the network's root key, so keep it secret and on another machine. To encrypt it: `wired backup - | age -p > wired.age`.
 
 ### If the root's state directory is lost
 
 A replica can't be promoted to root. Replicas never hold the root key, and every invite, certificate and member pins that key, so there is nothing to hand over. Without the key, the network keeps running only as long as the replicas' anchor certificates last: 15 to 30 days after the root disappears. Members renew at replicas until then.
 
-- **From a backup.** Restore the directory and run `wired anchor` with the same `--name`. Only `<name>.key` is irreplaceable. It never changes, so one copy of it is enough. `anchor/state` holds the members, revocations, approvals and join secret, so a stale copy loses whatever changed after it was taken. Back it up again after each `revoke`, `rotate`, `approve` and new join. A stale copy is worse than it looks: members and replicas ignore a restored root's updates as older than the state they already hold, until the root has made as many changes as it missed. Until then, a revocation you redo there doesn't reach them.
-- **Without a backup.** Start a new network: run `wired anchor` with an empty state directory, which prints a new invite. Restart every member and replica with that invite, and approve the replicas again. Keys and names can stay the same. Each node ignores its cached state for the old network.
-
-Don't run `wired anchor` on an empty state directory if you meant to restore. It quietly creates a new network.
+- **From a backup.** Run `wired restore <file>`, then `wired anchor` with the same `--name`. A copy of the state directory works as well. Only the key is irreplaceable, and it never changes. The rest is the members, tags, open invites, revocations, approvals and join secret, which a stale backup has as they were. With a replica running, the root catches up from it when it starts, but not on approvals that were not used yet. Without one, whatever changed since is lost, revocations included, so make a new backup after each change.
+- **Without a backup.** Start a new network: run `wired anchor --new` with an empty state directory, which prints a new invite. Restart every member and replica with that invite, and approve the replicas again. Keys and names can stay the same. Each node ignores its cached state for the old network.
 
 ## Security model
 
-- The **invite is a credential**: it can add new nodes until the secret is rotated. Treat it like a password.
+- The **invite is a credential**: the network's own can add new nodes until the secret is rotated. Treat it like a password. A limited invite has a secret of its own, and the root counts its uses.
 - A new key joins by proving it knows the secret with an HMAC bound to the TLS session. The secret itself never goes over the wire. After that, the key itself is the identity.
 - Anchors give members 24-hour certificates that bind a name to a key. Certificates chain to the root key, and every node checks them before opening any service stream.
 - Revocations reach every connected node at once. A node cut off from all anchors catches up when it reconnects. Even then, a revoked node's certificate expires within 24 hours, and connections close when the peer's certificate expires.
@@ -175,12 +197,14 @@ See [`spec/PROTOCOL.md`](spec/PROTOCOL.md) for the wire protocol.
 | `crates/wired-ffi` | C ABI used by the Go binding |
 | `bindings/{go,node,swift}` | language bindings |
 | `spec/PROTOCOL.md` | wire protocol |
-| `tests/interop/` | NAT scenario and cross-language matrix |
+| `contrib/` | example config and systemd unit |
+| `tests/interop/` | CLI and NAT scenarios, cross-language matrix |
 
 ## Testing
 
 ```sh
 cargo test --workspace          # unit tests + in-process networks (direct and relay-only)
+tests/interop/cli.sh            # the CLI end to end: invites, tags, config, backup
 tests/interop/nat.sh            # rootless netns: hole punching through NAT, relay fallback with UDP blocked
 tests/interop/matrix.sh         # echo between Rust, Go, Node and Swift, every pair
 (cd bindings/go && go test ./...)

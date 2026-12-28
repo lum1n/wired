@@ -43,7 +43,7 @@ jobs:
           mkdir -p out stage/wired-node
           cp bindings/node/index.js bindings/node/index.d.ts bindings/node/package.json bindings/node/wired.*.node stage/wired-node/
           tar -czf "out/wired-node-$version-${{ matrix.platform }}.tar.gz" -C stage wired-node
-          tar -czf "out/wired-$version-${{ matrix.platform }}.tar.gz" -C target/release wired
+          tar -czf "out/wired-$version-${{ matrix.platform }}.tar.gz" -C target/release wired -C ../../contrib wired.toml wired.service
           # Debug info is most of the static lib's size; -S drops only that, with GNU and Apple strip alike.
           mkdir stage/go && cp target/release/libwired_ffi.a stage/go/ && strip -S stage/go/libwired_ffi.a
           tar -czf "out/wired-go-$version-${{ matrix.platform }}.tar.gz" -C stage/go libwired_ffi.a
