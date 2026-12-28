@@ -211,7 +211,7 @@ pub unsafe extern "C" fn wired_path(n: *const WiredNode, peer: *const c_char) ->
     }
 }
 
-/// `allow` (nullable): comma-separated node names that may connect. NULL
+/// `allow` (nullable): comma-separated node names, or `tag:<tag>`, that may connect. NULL
 /// allows every member; an empty string allows nobody.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wired_listen(
@@ -304,14 +304,93 @@ pub unsafe extern "C" fn wired_node_is_root(n: *const WiredNode) -> c_int {
     unsafe { &*n }.node.is_root() as c_int
 }
 
-/// One member per line: `name<TAB>id<TAB>anchor|member`.
+/// A comma-separated list; NULL or "" is empty.
+unsafe fn list(p: *const c_char) -> Result<Vec<String>> {
+    Ok(unsafe { opt_str(p) }?.unwrap_or("").split(',').filter(|s| !s.is_empty()).map(Into::into).collect())
+}
+
+/// Root only: an invite for `uses` nodes (0 = 1), lasting `expires_secs` (0 = a day), only
+/// for a node called `name` (nullable), giving it `tags` (nullable, comma-separated).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wired_create_invite(
+    n: *const WiredNode,
+    uses: u32,
+    expires_secs: u64,
+    name: *const c_char,
+    tags: *const c_char,
+    invite: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> c_int {
+    ffi(err, || {
+        let mut o = wired::InviteOptions {
+            name: unsafe { opt_str(name) }?.map(Into::into),
+            tags: unsafe { list(tags) }?.into_iter().collect(),
+            ..Default::default()
+        };
+        if uses > 0 {
+            o.uses = uses;
+        }
+        if expires_secs > 0 {
+            o.expires_in = std::time::Duration::from_secs(expires_secs);
+        }
+        let new = unsafe { &*n }.node.create_invite(o)?;
+        unsafe { *invite = c_string(new) };
+        Ok(())
+    })
+}
+
+/// One open limited invite per line: `id<TAB>uses<TAB>expires (Unix seconds)<TAB>name<TAB>tags`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wired_invites(n: *const WiredNode) -> *mut c_char {
+    let line = |i: wired::PendingInvite| {
+        format!("{}\t{}\t{}\t{}\t{}\n", i.id, i.uses, i.expires, i.name.unwrap_or_default(), i.tags.join(","))
+    };
+    c_string(unsafe { &*n }.node.invites().into_iter().map(line).collect::<String>())
+}
+
+/// Root only: cancels a limited invite, by its id from `wired_invites`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wired_cancel_invite(n: *const WiredNode, id: *const c_char, err: *mut *mut c_char) -> c_int {
+    ffi(err, || unsafe { &*n }.node.cancel_invite(unsafe { req_str(id, "id") }?))
+}
+
+/// Root only: sets the tags of `node` to `tags` (comma-separated; NULL or "" removes them all).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wired_set_tags(
+    n: *const WiredNode,
+    node: *const c_char,
+    tags: *const c_char,
+    err: *mut *mut c_char,
+) -> c_int {
+    ffi(err, || unsafe { &*n }.node.set_tags(unsafe { req_str(node, "node") }?, unsafe { list(tags) }?))
+}
+
+/// Blocks for a round trip to `node`, connecting first if needed. `*micros` receives its time.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wired_ping(
+    n: *const WiredNode,
+    node: *const c_char,
+    micros: *mut u64,
+    err: *mut *mut c_char,
+) -> c_int {
+    ffi(err, || {
+        let p = RT.block_on(unsafe { &*n }.node.ping(unsafe { req_str(node, "node") }?))?;
+        unsafe { *micros = p.rtt.as_micros() as u64 };
+        Ok(())
+    })
+}
+
+/// One member per line: `name<TAB>id<TAB>anchor|member<TAB>tags`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wired_members(n: *const WiredNode) -> *mut c_char {
     let lines: String = unsafe { &*n }
         .node
         .members()
         .iter()
-        .map(|m| format!("{}\t{}\t{}\n", m.name, m.id, if m.anchor { "anchor" } else { "member" }))
+        .map(|m| {
+            let role = if m.anchor { "anchor" } else { "member" };
+            format!("{}\t{}\t{role}\t{}\n", m.name, m.id, m.tags.join(","))
+        })
         .collect();
     c_string(lines)
 }

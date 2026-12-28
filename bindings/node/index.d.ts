@@ -5,7 +5,7 @@ import type { EventEmitter } from 'node:events'
 
 export interface JoinOptions {
   name: string
-  /** Defaults to the WIRED_INVITE environment variable. */
+  /** Defaults to the WIRED_INVITE environment variable. Needed only the first time this node joins. */
   invite?: string
   stateDir?: string
   /** Keep keys in memory only. */
@@ -52,8 +52,43 @@ export interface WiredSocket extends Socket {
 }
 
 export interface ServiceOptions {
-  /** Node names that may connect; default: every member. */
+  /** Node names, or `tag:<tag>`, that may connect; default: every member. */
   allow?: string[]
+}
+
+export interface ExposeOptions extends ServiceOptions {
+  /**
+   * The service speaks HTTP/1.1: tell it who is calling, in the Wired-Node, Wired-Node-Id and
+   * Wired-Tags headers. Make sure it can only be reached through Wired.
+   */
+  httpIdentity?: boolean
+}
+
+export interface InviteOptions {
+  /** How many nodes it can add (default 1). */
+  uses?: number
+  /** Seconds it lasts (default a day). */
+  expiresIn?: number
+  /** Only a node with this name can use it. */
+  name?: string
+  /** Tags the nodes it adds get. */
+  tags?: string[]
+}
+
+export interface PendingInvite {
+  /** For `cancelInvite`; not a secret. */
+  id: string
+  uses: number
+  /** Unix seconds. */
+  expires: number
+  name?: string
+  tags: string[]
+}
+
+export interface Ping {
+  /** Milliseconds. */
+  rtt: number
+  path?: 'direct' | 'relay'
 }
 
 export interface Relay {
@@ -81,6 +116,7 @@ export interface Member {
   name: string
   id: string
   anchor: boolean
+  tags: string[]
 }
 
 export interface Task {
@@ -116,14 +152,23 @@ export declare class Node {
   revoke(name: string): string
   /** Root only: replaces the invite; returns the new one. */
   rotateInvite(): string
+  /** Root only: an invite limited in uses and time. Revoking or rotating cancels it. */
+  createInvite(options?: InviteOptions): string
+  /** Root only: the limited invites that can still be used. */
+  invites(): PendingInvite[]
+  /** Root only: cancels a limited invite. */
+  cancelInvite(id: string): void
+  /** Root only: sets a node's tags, replacing the ones it has. */
+  setTags(node: string, tags: string[]): void
   /** Root only: lets the replica anchor with this id join. */
   approveAnchor(id: string): void
   dial(target: string): Promise<WiredSocket>
   listen(service: string, options?: ServiceOptions): WiredServer
   serve(service: string, server: EventEmitter, options?: ServiceOptions): WiredServer
-  expose(service: string, target: string, options?: ServiceOptions): Task
+  expose(service: string, target: string, options?: ExposeOptions): Task
   forward(local: string, target: string): Promise<Task>
   httpAgent(options?: AgentOptions): Agent
   path(node: string): 'direct' | 'relay' | null
+  ping(node: string): Promise<Ping>
   close(): Promise<void>
 }

@@ -84,7 +84,7 @@ class Node {
     return this._inner.isRoot
   }
 
-  /** Every member, as `{ name, id, anchor }`. */
+  /** Every member, as `{ name, id, anchor, tags }`. */
   members() {
     return this._inner.members()
   }
@@ -119,6 +119,26 @@ class Node {
     return this._inner.rotateInvite()
   }
 
+  /** Root only: an invite for one node, for a day; `{ uses, expiresIn, name, tags }` change that. */
+  createInvite(options) {
+    return this._inner.createInvite(options)
+  }
+
+  /** Root only: the limited invites that can still be used. */
+  invites() {
+    return this._inner.invites()
+  }
+
+  /** Root only: cancels a limited invite, by its id from `invites()`. */
+  cancelInvite(id) {
+    return this._inner.cancelInvite(id)
+  }
+
+  /** Root only: sets a node's tags, replacing the ones it has. */
+  setTags(node, tags) {
+    return this._inner.setTags(node, tags)
+  }
+
   /** Root only: lets the replica anchor with this id join. */
   approveAnchor(id) {
     return this._inner.approveAnchor(id)
@@ -132,7 +152,7 @@ class Node {
 
   /**
    * Accepts streams for `service`; listen for `connection` events.
-   * `options.allow`: node names that may connect (default: every member).
+   * `options.allow`: node names, or `tag:<tag>`, that may connect (default: every member).
    */
   listen(service, options = {}) {
     return new WiredServer(this._inner.listen(service, options.allow), service)
@@ -145,9 +165,12 @@ class Node {
     return s
   }
 
-  /** Forwards streams for `service` to a local TCP address. */
+  /**
+   * Forwards streams for `service` to a local TCP address. For an HTTP/1.1 service,
+   * `options.httpIdentity` tells it who is calling, in Wired-Node, Wired-Node-Id and Wired-Tags headers.
+   */
   expose(service, target, options = {}) {
-    return this._inner.expose(service, target, options.allow)
+    return this._inner.expose(service, target, options.allow, options.httpIdentity)
   }
 
   /** Listens on a local TCP address and forwards to `service@node`. */
@@ -169,6 +192,11 @@ class Node {
   /** 'direct', 'relay', or null when not connected to `node`. */
   path(node) {
     return this._inner.path(node)
+  }
+
+  /** Times a round trip to `node`: `{ rtt, path }`, in milliseconds. */
+  ping(node) {
+    return this._inner.ping(node)
   }
 
   close() {
