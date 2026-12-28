@@ -170,6 +170,36 @@ async fn restoring_the_root_does_not_revive_a_used_invite() {
     }
 }
 
+/// Saving takes the same locks as changing the network. Taken in another order, two changes at
+/// once froze the anchor for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_that_saves_its_state_takes_changes_at_once() {
+    let dir = temp_dir("at-once");
+    let vps = root_builder().state_dir(&dir).spawn().await.unwrap();
+    let (done, all_done) = std::sync::mpsc::channel();
+    for i in 0..4 {
+        let (vps, done) = (vps.clone(), done.clone());
+        std::thread::spawn(move || {
+            for _ in 0..50 {
+                vps.create_invite(InviteOptions::default()).unwrap();
+                if i == 0 {
+                    vps.rotate_invite().unwrap();
+                }
+            }
+            done.send(()).unwrap();
+        });
+    }
+    for _ in 0..4 {
+        if all_done.recv_timeout(Duration::from_secs(30)).is_err() {
+            // A panic would wait forever for the runtime's own stuck threads.
+            eprintln!("the anchor is deadlocked, or a change failed");
+            std::process::abort();
+        }
+    }
+    close([vps]).await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tags_decide_who_may_use_a_service() {
     let vps = root().await;
