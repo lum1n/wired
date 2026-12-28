@@ -100,3 +100,22 @@ private func localAnchor() async throws -> WiredNode {
     #expect(throws: WiredError.self) { try vps.addRelay(url: "ftp://nope") }
     await vps.close()
 }
+
+@Test func limitedInvitesTagsAndPing() async throws {
+    let vps = try await localAnchor()
+    let invite = try vps.createInvite(options: InviteOptions(name: "laptop", tags: ["backend"]))
+    #expect(vps.invites().map(\.uses) == [1])
+    let laptop = try await join(options: JoinOptions(name: "laptop", invite: invite, ephemeral: true))
+    #expect(vps.members().first { $0.name == "laptop" }?.tags == ["backend"])
+    await #expect(throws: WiredError.self) {
+        try await join(options: JoinOptions(name: "other", invite: invite, ephemeral: true))
+    }
+    try vps.setTags(node: "laptop", tags: [])
+    #expect(vps.members().first { $0.name == "laptop" }?.tags == [])
+    _ = try vps.createInvite(options: InviteOptions())
+    try vps.cancelInvite(id: vps.invites()[0].id)
+    #expect(vps.invites().isEmpty)
+    #expect(try await laptop.ping(node: "vps").rtt > 0)
+    await laptop.close()
+    await vps.close()
+}

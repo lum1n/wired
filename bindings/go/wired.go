@@ -25,14 +25,17 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // JoinOptions configures a member node.
 type JoinOptions struct {
 	Name string
-	// Invite defaults to the WIRED_INVITE environment variable.
+	// Invite defaults to the WIRED_INVITE environment variable. Needed only
+	// the first time this node joins.
 	Invite string
 	// StateDir defaults to $XDG_CONFIG_HOME/wired.
 	StateDir string
@@ -176,14 +179,15 @@ type Member struct {
 	Name   string
 	ID     string
 	Anchor bool
+	Tags   []string
 }
 
 // Members lists the network's nodes, as last synced from an anchor.
 func (n *Node) Members() []Member {
 	var out []Member
 	for _, line := range strings.Split(n.str(func(p *C.WiredNode) *C.char { return C.wired_members(p) }), "\n") {
-		if f := strings.Split(line, "\t"); len(f) == 3 {
-			out = append(out, Member{Name: f[0], ID: f[1], Anchor: f[2] == "anchor"})
+		if f := strings.Split(line, "\t"); len(f) == 4 {
+			out = append(out, Member{Name: f[0], ID: f[1], Anchor: f[2] == "anchor", Tags: splitList(f[3])})
 		}
 	}
 	return out
@@ -204,6 +208,78 @@ func (n *Node) RotateInvite() (string, error) {
 	return n.inviteCall(func(p *C.WiredNode, out **C.char, cerr **C.char) C.int {
 		return C.wired_rotate_invite(p, out, cerr)
 	})
+}
+
+// InviteOptions limits an invite. The zero value is one node, within a day.
+type InviteOptions struct {
+	// Uses is how many nodes it can add (default 1).
+	Uses uint32
+	// ExpiresIn is how long it lasts, in whole seconds (default a day).
+	ExpiresIn time.Duration
+	// Name: only a node with this name can use it.
+	Name string
+	// Tags are given to the nodes it adds.
+	Tags []string
+}
+
+// CreateInvite makes an invite limited in uses and time (root only). Revoking a
+// node or rotating the invite cancels it.
+func (n *Node) CreateInvite(o InviteOptions) (string, error) {
+	secs := uint64(o.ExpiresIn / time.Second)
+	if o.ExpiresIn != 0 && (o.ExpiresIn < 0 || secs == 0) {
+		return "", errors.New("wired: ExpiresIn must be at least a second")
+	}
+	return n.inviteCall(func(p *C.WiredNode, out **C.char, cerr **C.char) C.int {
+		name, tags := cstr(o.Name), cstr(strings.Join(o.Tags, ","))
+		defer freeC(name)
+		defer freeC(tags)
+		return C.wired_create_invite(p, C.uint32_t(o.Uses), C.uint64_t(secs), name, tags, out, cerr)
+	})
+}
+
+// PendingInvite is a limited invite that can still be used.
+type PendingInvite struct {
+	// ID is for CancelInvite; not a secret.
+	ID      string
+	Uses    uint32
+	Expires time.Time
+	Name    string
+	Tags    []string
+}
+
+// Invites lists the limited invites that can still be used (root only).
+func (n *Node) Invites() []PendingInvite {
+	var out []PendingInvite
+	for _, line := range strings.Split(n.str(func(p *C.WiredNode) *C.char { return C.wired_invites(p) }), "\n") {
+		if f := strings.Split(line, "\t"); len(f) == 5 {
+			uses, _ := strconv.ParseUint(f[1], 10, 32)
+			expires, _ := strconv.ParseInt(f[2], 10, 64)
+			out = append(out, PendingInvite{f[0], uint32(uses), time.Unix(expires, 0), f[3], splitList(f[4])})
+		}
+	}
+	return out
+}
+
+// CancelInvite cancels a limited invite, by its ID from Invites (root only).
+func (n *Node) CancelInvite(id string) error {
+	return n.strCall(id, func(p *C.WiredNode, s *C.char, cerr **C.char) C.int { return C.wired_cancel_invite(p, s, cerr) })
+}
+
+// SetTags sets a node's tags, replacing the ones it has (root only).
+// Allowlists take a tag as "tag:<tag>".
+func (n *Node) SetTags(node string, tags ...string) error {
+	return n.strCall(node, func(p *C.WiredNode, s *C.char, cerr **C.char) C.int {
+		t := cstr(strings.Join(tags, ","))
+		defer freeC(t)
+		return C.wired_set_tags(p, s, t, cerr)
+	})
+}
+
+func splitList(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, ",")
 }
 
 func (n *Node) inviteCall(f func(*C.WiredNode, **C.char, **C.char) C.int) (string, error) {
@@ -239,24 +315,24 @@ func (n *Node) Relays() []Relay {
 
 // AddRelay lists a relay (e.g. https://robin.exe.xyz) for the whole network (root only).
 func (n *Node) AddRelay(url string) error {
-	return n.urlCall(url, func(p *C.WiredNode, u *C.char, cerr **C.char) C.int { return C.wired_add_relay(p, u, cerr) })
+	return n.strCall(url, func(p *C.WiredNode, u *C.char, cerr **C.char) C.int { return C.wired_add_relay(p, u, cerr) })
 }
 
 // RemoveRelay stops listing a relay (root only).
 func (n *Node) RemoveRelay(url string) error {
-	return n.urlCall(url, func(p *C.WiredNode, u *C.char, cerr **C.char) C.int { return C.wired_remove_relay(p, u, cerr) })
+	return n.strCall(url, func(p *C.WiredNode, u *C.char, cerr **C.char) C.int { return C.wired_remove_relay(p, u, cerr) })
 }
 
-func (n *Node) urlCall(url string, f func(*C.WiredNode, *C.char, **C.char) C.int) error {
+func (n *Node) strCall(arg string, f func(*C.WiredNode, *C.char, **C.char) C.int) error {
 	p, done, err := n.handle()
 	if err != nil {
 		return err
 	}
 	defer done()
-	cu := cstr(url)
-	defer freeC(cu)
+	ca := cstr(arg)
+	defer freeC(ca)
 	var cerr *C.char
-	if f(p, cu, &cerr) != 0 {
+	if f(p, ca, &cerr) != 0 {
 		return takeErr(cerr)
 	}
 	return nil
@@ -350,6 +426,38 @@ func (n *Node) Path(node string) PathKind {
 	cn := cstr(node)
 	defer freeC(cn)
 	return PathKind(C.wired_path(p, cn))
+}
+
+// Ping times a round trip to node, connecting to it first if needed. Like
+// Dial, it returns early when ctx ends.
+func (n *Node) Ping(ctx context.Context, node string) (time.Duration, error) {
+	p, done, err := n.handle()
+	if err != nil {
+		return 0, err
+	}
+	type result struct {
+		rtt time.Duration
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		defer done()
+		cn := cstr(node)
+		defer freeC(cn)
+		var micros C.uint64_t
+		var cerr *C.char
+		if C.wired_ping(p, cn, &micros, &cerr) != 0 {
+			ch <- result{err: takeErr(cerr)}
+			return
+		}
+		ch <- result{rtt: time.Duration(micros) * time.Microsecond}
+	}()
+	select {
+	case r := <-ch:
+		return r.rtt, r.err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
 }
 
 var wiredHost = regexp.MustCompile(`^([a-z0-9-]+)\.([a-z0-9-]+)\.wired\.?$`)

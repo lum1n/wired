@@ -77,6 +77,45 @@ pub struct MemberInfo {
     pub name: String,
     pub id: String,
     pub anchor: bool,
+    pub tags: Vec<String>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct InviteOptions {
+    /// How many nodes it can add (default 1).
+    pub uses: Option<u32>,
+    /// Seconds it lasts (default a day).
+    pub expires_in: Option<u32>,
+    /// Only a node with this name can use it.
+    pub name: Option<String>,
+    /// Tags the nodes it adds get.
+    pub tags: Option<Vec<String>>,
+}
+
+#[napi(object)]
+pub struct PendingInvite {
+    pub id: String,
+    pub uses: u32,
+    /// Unix seconds.
+    pub expires: f64,
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[napi(object)]
+pub struct PingResult {
+    /// Milliseconds.
+    pub rtt: f64,
+    /// "direct" or "relay"; absent until the connection settles on one.
+    pub path: Option<String>,
+}
+
+fn path_name(p: wired::PathKind) -> String {
+    match p {
+        wired::PathKind::Direct => "direct".into(),
+        wired::PathKind::Relay => "relay".into(),
+    }
 }
 
 #[napi(object)]
@@ -196,7 +235,7 @@ impl WiredNode {
         self.node
             .members()
             .into_iter()
-            .map(|m| MemberInfo { name: m.name, id: m.id.to_string(), anchor: m.anchor })
+            .map(|m| MemberInfo { name: m.name, id: m.id.to_string(), anchor: m.anchor, tags: m.tags })
             .collect()
     }
 
@@ -243,6 +282,40 @@ impl WiredNode {
         self.node.rotate_invite().map_err(anyhow_napi)
     }
 
+    /// Root only: an invite limited in uses and time.
+    #[napi]
+    pub fn create_invite(&self, options: Option<InviteOptions>) -> Result<String> {
+        let o = options.unwrap_or_default();
+        let d = wired::InviteOptions::default();
+        self.node
+            .create_invite(wired::InviteOptions {
+                uses: o.uses.unwrap_or(d.uses),
+                expires_in: o.expires_in.map_or(d.expires_in, |s| std::time::Duration::from_secs(s.into())),
+                name: o.name,
+                tags: o.tags.into_iter().flatten().collect(),
+            })
+            .map_err(anyhow_napi)
+    }
+
+    /// Root only: the limited invites that can still be used.
+    #[napi]
+    pub fn invites(&self) -> Vec<PendingInvite> {
+        let open = self.node.invites().into_iter();
+        open.map(|i| PendingInvite { id: i.id, uses: i.uses, expires: i.expires as f64, name: i.name, tags: i.tags })
+            .collect()
+    }
+
+    #[napi]
+    pub fn cancel_invite(&self, id: String) -> Result<()> {
+        self.node.cancel_invite(&id).map_err(anyhow_napi)
+    }
+
+    /// Root only: sets a node's tags, replacing the ones it has.
+    #[napi]
+    pub fn set_tags(&self, node: String, tags: Vec<String>) -> Result<()> {
+        self.node.set_tags(&node, tags).map_err(anyhow_napi)
+    }
+
     /// Root only: allows a replica anchor with this id.
     #[napi]
     pub fn approve_anchor(&self, id: String) -> Result<()> {
@@ -268,12 +341,15 @@ impl WiredNode {
     }
 
     #[napi]
-    pub fn expose(&self, service: String, target: String, allow: Option<Vec<String>>) -> Result<WiredTask> {
-        let task = match allow {
-            Some(a) => self.node.expose_allow(&service, target, a),
-            None => self.node.expose(&service, target),
-        }
-        .map_err(anyhow_napi)?;
+    pub fn expose(
+        &self,
+        service: String,
+        target: String,
+        allow: Option<Vec<String>>,
+        http_identity: Option<bool>,
+    ) -> Result<WiredTask> {
+        let options = wired::ExposeOptions { allow, http_identity: http_identity.unwrap_or(false) };
+        let task = self.node.expose_with(&service, target, options).map_err(anyhow_napi)?;
         Ok(WiredTask { local_addr: None, task: Mutex::new(Some(task)) })
     }
 
@@ -286,10 +362,14 @@ impl WiredNode {
     /// "direct", "relay", or null when there is no connection to `node`.
     #[napi]
     pub fn path(&self, node: String) -> Option<String> {
-        self.node.path(&node).map(|p| match p {
-            wired::PathKind::Direct => "direct".into(),
-            wired::PathKind::Relay => "relay".into(),
-        })
+        self.node.path(&node).map(path_name)
+    }
+
+    /// Times a round trip to `node`, connecting first if needed.
+    #[napi]
+    pub async fn ping(&self, node: String) -> Result<PingResult> {
+        let p = self.node.ping(&node).await.map_err(anyhow_napi)?;
+        Ok(PingResult { rtt: p.rtt.as_secs_f64() * 1000.0, path: p.path.map(path_name) })
     }
 
     #[napi]

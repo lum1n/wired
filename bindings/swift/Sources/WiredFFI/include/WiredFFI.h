@@ -283,9 +283,19 @@ void uniffi_wired_swift_fn_method_wirednode_add_relay(uint64_t ptr, RustBuffer u
 void uniffi_wired_swift_fn_method_wirednode_approve_anchor(uint64_t ptr, RustBuffer id, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_CANCEL_INVITE
+#define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_CANCEL_INVITE
+void uniffi_wired_swift_fn_method_wirednode_cancel_invite(uint64_t ptr, RustBuffer id, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_CLOSE
 #define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_CLOSE
 uint64_t uniffi_wired_swift_fn_method_wirednode_close(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_CREATE_INVITE
+#define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_CREATE_INVITE
+RustBuffer uniffi_wired_swift_fn_method_wirednode_create_invite(uint64_t ptr, RustBuffer options, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_DIAL
@@ -295,7 +305,7 @@ uint64_t uniffi_wired_swift_fn_method_wirednode_dial(uint64_t ptr, RustBuffer ta
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_EXPOSE
 #define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_EXPOSE
-uint64_t uniffi_wired_swift_fn_method_wirednode_expose(uint64_t ptr, RustBuffer service, RustBuffer target, RustBuffer allow, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_wired_swift_fn_method_wirednode_expose(uint64_t ptr, RustBuffer service, RustBuffer target, RustBuffer allow, int8_t http_identity, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_FORWARD
@@ -311,6 +321,11 @@ RustBuffer uniffi_wired_swift_fn_method_wirednode_id(uint64_t ptr, RustCallStatu
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_INVITE
 #define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_INVITE
 RustBuffer uniffi_wired_swift_fn_method_wirednode_invite(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_INVITES
+#define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_INVITES
+RustBuffer uniffi_wired_swift_fn_method_wirednode_invites(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_IS_ANCHOR
@@ -343,6 +358,11 @@ RustBuffer uniffi_wired_swift_fn_method_wirednode_name(uint64_t ptr, RustCallSta
 RustBuffer uniffi_wired_swift_fn_method_wirednode_path(uint64_t ptr, RustBuffer node, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_PING
+#define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_PING
+uint64_t uniffi_wired_swift_fn_method_wirednode_ping(uint64_t ptr, RustBuffer node
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_RELAYS
 #define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_RELAYS
 RustBuffer uniffi_wired_swift_fn_method_wirednode_relays(uint64_t ptr, RustCallStatus *_Nonnull out_status
@@ -361,6 +381,11 @@ RustBuffer uniffi_wired_swift_fn_method_wirednode_revoke(uint64_t ptr, RustBuffe
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_ROTATE_INVITE
 #define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_ROTATE_INVITE
 RustBuffer uniffi_wired_swift_fn_method_wirednode_rotate_invite(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_SET_TAGS
+#define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_METHOD_WIREDNODE_SET_TAGS
+void uniffi_wired_swift_fn_method_wirednode_set_tags(uint64_t ptr, RustBuffer node, RustBuffer tags, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_FN_CLONE_WIREDSTREAM
@@ -724,9 +749,21 @@ uint16_t uniffi_wired_swift_checksum_method_wirednode_approve_anchor(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_CANCEL_INVITE
+#define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_CANCEL_INVITE
+uint16_t uniffi_wired_swift_checksum_method_wirednode_cancel_invite(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_CLOSE
 #define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_CLOSE
 uint16_t uniffi_wired_swift_checksum_method_wirednode_close(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_CREATE_INVITE
+#define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_CREATE_INVITE
+uint16_t uniffi_wired_swift_checksum_method_wirednode_create_invite(void
     
 );
 #endif
@@ -757,6 +794,12 @@ uint16_t uniffi_wired_swift_checksum_method_wirednode_id(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_INVITE
 #define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_INVITE
 uint16_t uniffi_wired_swift_checksum_method_wirednode_invite(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_INVITES
+#define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_INVITES
+uint16_t uniffi_wired_swift_checksum_method_wirednode_invites(void
     
 );
 #endif
@@ -796,6 +839,12 @@ uint16_t uniffi_wired_swift_checksum_method_wirednode_path(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_PING
+#define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_PING
+uint16_t uniffi_wired_swift_checksum_method_wirednode_ping(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_RELAYS
 #define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_RELAYS
 uint16_t uniffi_wired_swift_checksum_method_wirednode_relays(void
@@ -817,6 +866,12 @@ uint16_t uniffi_wired_swift_checksum_method_wirednode_revoke(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_ROTATE_INVITE
 #define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_ROTATE_INVITE
 uint16_t uniffi_wired_swift_checksum_method_wirednode_rotate_invite(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_SET_TAGS
+#define UNIFFI_FFIDEF_UNIFFI_WIRED_SWIFT_CHECKSUM_METHOD_WIREDNODE_SET_TAGS
+uint16_t uniffi_wired_swift_checksum_method_wirednode_set_tags(void
     
 );
 #endif

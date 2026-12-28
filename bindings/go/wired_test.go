@@ -219,3 +219,43 @@ func TestAddAndRemoveRelay(t *testing.T) {
 		t.Fatal("accepted a non-http relay url")
 	}
 }
+
+func TestLimitedInvitesTagsAndPing(t *testing.T) {
+	vps := testAnchor(t)
+	invite, err := vps.CreateInvite(InviteOptions{Name: "laptop", Tags: []string{"backend", "ci"}, ExpiresIn: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if open := vps.Invites(); len(open) != 1 || open[0].Uses != 1 || open[0].Name != "laptop" || time.Until(open[0].Expires) > time.Minute {
+		t.Fatalf("open invites: %+v", open)
+	}
+	laptop := testMember(t, "laptop", invite)
+	if _, err := Join(JoinOptions{Name: "other", Invite: invite, Ephemeral: true}); err == nil || !strings.Contains(err.Error(), "already used") {
+		t.Fatalf("a used invite: %v", err)
+	}
+	tags := func() string {
+		for _, m := range vps.Members() {
+			if m.Name == "laptop" {
+				return strings.Join(m.Tags, ",")
+			}
+		}
+		return "not a member"
+	}
+	if got := tags(); got != "backend,ci" {
+		t.Fatalf("tags: %q", got)
+	}
+	if err := vps.SetTags("laptop"); err != nil || tags() != "" {
+		t.Fatalf("clearing tags: %v, %q", err, tags())
+	}
+	if _, err := vps.CreateInvite(InviteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vps.CancelInvite(vps.Invites()[0].ID); err != nil || len(vps.Invites()) != 0 {
+		t.Fatalf("cancel: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if rtt, err := laptop.Ping(ctx, "vps"); err != nil || rtt <= 0 {
+		t.Fatalf("ping: %v, %v", rtt, err)
+	}
+}

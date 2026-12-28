@@ -3,7 +3,7 @@
 //! TLS-terminating proxy such as exe.dev's.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, RwLock},
 };
@@ -12,11 +12,9 @@ use anyhow::{Context, Result, ensure};
 use data_encoding::HEXLOWER;
 use iroh::SecretKey;
 use iroh_relay::{
-    KeyCache,
-    defaults::DEFAULT_KEY_CACHE_CAPACITY,
+    http::ProtocolVersion,
     server::{
-        Access, AccessControl, ClientRequest, Metrics, QuicConfig, Server, ServerConfig,
-        http_server::{Handlers, RelayService},
+        Access, AccessControl, ClientRequest, QuicConfig, RelayUrls, Server, ServerConfig, http_server::RelayService,
     },
 };
 use sha2::{Digest, Sha256};
@@ -83,6 +81,8 @@ pub(crate) struct Admission {
     denied: BTreeSet<[u8; 32]>,
     /// Admits a key the network doesn't know yet, so it can join.
     token: Option<String>,
+    /// The same for each limited invite, until it expires (Unix seconds).
+    invites: BTreeMap<String, u64>,
 }
 
 impl Admission {
@@ -95,7 +95,14 @@ impl Admission {
             members: snap.members.values().copied().chain(keys).collect(),
             denied: snap.denied.clone(),
             token: Some(bearer(&token)),
+            invites: snap.invite_tokens.iter().map(|(t, expires)| (bearer(t), *expires)).collect(),
         }
+    }
+
+    /// Whether `token` lets in a key the network doesn't know yet.
+    fn admits(&self, token: &str) -> bool {
+        self.token.as_deref() == Some(token)
+            || self.invites.get(token).is_some_and(|expires| *expires > crate::cert::now_unix())
     }
 }
 
@@ -112,9 +119,7 @@ impl AccessControl for RelayAccess {
         if admission.denied.contains(key.as_bytes()) {
             return Access::Deny { reason: Some("revoked".into()) };
         }
-        if admission.members.contains(key.as_bytes())
-            || admission.token.as_ref().is_some_and(|t| request.auth_token().as_deref() == Some(t.as_str()))
-        {
+        if admission.members.contains(key.as_bytes()) || request.auth_token().is_some_and(|t| admission.admits(&t)) {
             return Access::Allow;
         }
         Access::Deny { reason: Some("not a member of this network".into()) }
@@ -190,14 +195,6 @@ pub(crate) async fn start(serve: &RelayServe, key: &SecretKey) -> Result<ServedR
 async fn start_with(serve: &RelayServe, key: &SecretKey, admit_timeout: std::time::Duration) -> Result<ServedRelay> {
     let admission = Arc::new(RwLock::new(Admission::default()));
     let access = Arc::new(RelayAccess { admission: admission.clone() });
-    let service = RelayService::new(
-        Handlers::default(),
-        Default::default(),
-        None,
-        KeyCache::new(DEFAULT_KEY_CACHE_CAPACITY),
-        access,
-        Arc::new(Metrics::default()),
-    );
     let (bind, tls_config, qad_bind) = match serve {
         RelayServe::Public { bind, qad_bind, .. } => (*bind, Some(tls::relay_server_config(key)?), *qad_bind),
         RelayServe::BehindProxy { bind, .. } => (*bind, None, None),
@@ -231,8 +228,6 @@ async fn start_with(serve: &RelayServe, key: &SecretKey, admit_timeout: std::tim
             RelayInfo { url: origin(url)?, pin: None, qad_port: None, owner: Some(*key.public().as_bytes()) }
         }
     };
-    let tls = tls_config.map(|c| tokio_rustls::TlsAcceptor::from(Arc::new(c)));
-    let http = http::serve(listener, tls, service.clone(), admit_timeout);
     let ip = match local_addr.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -241,6 +236,15 @@ async fn start_with(serve: &RelayServe, key: &SecretKey, admit_timeout: std::tim
     // A public relay's certificate is pinned by key, so the local address verifies as well.
     let scheme = if info.pin.is_some() { "https" } else { "http" };
     let self_url = format!("{scheme}://{}", SocketAddr::new(ip, local_addr.port()));
+    // Clients sign the URL they dialed, so another relay can't replay their handshake to this one.
+    let urls = [info.url.parse::<iroh::RelayUrl>()?, self_url.parse()?];
+    let service = RelayService::builder()
+        .access(access)
+        .relay_urls(RelayUrls::new(urls)?)
+        .min_protocol_version(ProtocolVersion::V3)
+        .build()?;
+    let tls = tls_config.map(|c| tokio_rustls::TlsAcceptor::from(Arc::new(c)));
+    let http = http::serve(listener, tls, service.clone(), admit_timeout);
     let running = Running { http, service, qad };
     Ok(ServedRelay { info, local_addr, admission, self_url, running: std::sync::Mutex::new(Some(running)) })
 }
@@ -320,7 +324,7 @@ mod tests {
 
         let upgrade = "GET /relay HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
-            Sec-WebSocket-Protocol: iroh-relay-v2\r\n\r\n";
+            Sec-WebSocket-Protocol: iroh-relay-v3\r\n\r\n";
         let (mut s, head) = http(relay.local_addr, upgrade).await;
         assert!(head.starts_with("HTTP/1.1 101"), "{head}");
         let closed = tokio::time::timeout(timeout * 5, async {

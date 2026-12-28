@@ -18,7 +18,7 @@ use tracing::debug;
 use crate::{
     cert::{self, Trust},
     frame,
-    node::{Inner, Peer, PeerInfo, Stream},
+    node::{Inner, Peer, PeerInfo, Ping, Stream, path_of},
     proto::{Cert, ErrorCode, JOIN_EXPORTER_LABEL, JOIN_MAC_CONTEXT, Open, PROTOCOL_VERSION, Reply, Snapshot},
 };
 
@@ -158,13 +158,7 @@ impl Inner {
     // --- dialing -------------------------------------------------------------
 
     pub(crate) async fn dial(self: &Arc<Self>, service: &str, node: &str) -> Result<Stream> {
-        let key = self.member(node).await?;
-        let id = PublicKey::from_bytes(&key).map_err(|e| anyhow!("{e}"))?;
-        let peer = match self.live_peer(id) {
-            Some(p) => p,
-            None => self.connect_hello(id).await?,
-        };
-        ensure!(peer.name == node, "node {node:?} answered as {:?}", peer.name);
+        let (id, peer) = self.peer(node).await?;
         let (send, recv, reply) = match request(&peer.conn, &Open::Service { name: service.to_string() }).await {
             Ok(r) => r,
             Err(e) => {
@@ -176,6 +170,32 @@ impl Inner {
             Reply::ServiceOk => Ok(Stream { send, recv, peer: PeerInfo { name: peer.name, id } }),
             other => Err(reply_err(other)),
         }
+    }
+
+    /// Times a round trip to `node`, connecting to it first if needed.
+    pub(crate) async fn ping(self: &Arc<Self>, node: &str) -> Result<Ping> {
+        let (id, peer) = self.peer(node).await?;
+        let start = std::time::Instant::now();
+        match request(&peer.conn, &Open::Ping).await {
+            Ok((.., Reply::Pong)) => Ok(Ping { rtt: start.elapsed(), path: path_of(&peer.conn) }),
+            Ok((.., other)) => Err(reply_err(other)),
+            Err(e) => {
+                self.peers.lock().unwrap().remove(&id);
+                Err(e)
+            }
+        }
+    }
+
+    /// An authenticated connection to `node`: the one there is, or a new one.
+    async fn peer(self: &Arc<Self>, node: &str) -> Result<(PublicKey, Peer)> {
+        let key = self.member(node).await?;
+        let id = PublicKey::from_bytes(&key).map_err(|e| anyhow!("{e}"))?;
+        let peer = match self.live_peer(id) {
+            Some(p) => p,
+            None => self.connect_hello(id).await?,
+        };
+        ensure!(peer.name == node, "node {node:?} answered as {:?}", peer.name);
+        Ok((id, peer))
     }
 
     /// The key of the member called `node`.
@@ -350,7 +370,7 @@ impl Inner {
             Open::Service { name } => {
                 let found = self.services.lock().unwrap().get(&name).map(|s| (s.tx.clone(), s.allow.clone()));
                 match found {
-                    Some((_, Some(allow))) if !allow.contains(&peer.name) => {
+                    Some((_, Some(allow))) if !self.snapshot().allows(&allow, &peer.name) => {
                         err(ErrorCode::Denied, format!("{} may not use {name:?} on {}", peer.name, self.name))
                     }
                     Some((tx, _)) => {
@@ -375,6 +395,7 @@ impl Inner {
                 Err(r) => r.into(),
             },
             Open::Watch => err(ErrorCode::Protocol, "not an anchor"),
+            Open::Ping => Reply::Pong,
         };
         frame::write(&mut send, &reply).await?;
         let _ = send.finish();

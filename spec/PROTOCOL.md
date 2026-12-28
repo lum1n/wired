@@ -1,8 +1,8 @@
-# Wired protocol, version 3
+# Wired protocol, version 4
 
 This document is normative for every Wired implementation and binding.
 
-`Join` and `Hello` carry the protocol version, 3. A node refuses any other version with `BadVersion`. Version 2 added the root's signature to snapshots; version 3 added the relay token to them, so every node in a network must run it. The ALPN, signature contexts and invite format still say `wired/1`; they did not change.
+`Join` and `Hello` carry the protocol version, 4. A node refuses any other version with `BadVersion`. Version 2 added the root's signature to snapshots; version 3 added the relay token to them; version 4 added tags and limited invites to them, and `Ping`. Every node in a network must run the same version. The ALPN, signature contexts and invite format still say `wired/1`; they did not change.
 
 ## Transport
 
@@ -22,11 +22,15 @@ A relay is listed as `RelayInfo { url, pin, qad_port, owner }`. There are two ki
 
 **Access.** Relays admit a client only when its key is not denied and either:
 - its key is in `members`, or is the root's or the relay's own; or
-- it presents `Authorization: Bearer hex(relay_token)`, so a node can join through the relay before the network knows its key.
+- it presents `Authorization: Bearer hex(t)`, where `t` is `relay_token` or a key of `invite_tokens` that hasn't expired, so a node can join through the relay before the network knows its key.
 
 `relay_token = SHA-256("wired/1 relay-token" ‖ network_id ‖ S)[..16]`. The root puts the current one in the snapshot. Rotating `S` (as revoking does) rotates it, so an old invite no longer gets a fresh key onto the relays. A node presents the token of the `S` it knows: members get in by key, so it doesn't matter when that is stale. A relay whose node has no snapshot the root signed yet uses the token of the `S` in its invite.
 
-The token keeps strangers off the relay's bandwidth; it is not what protects traffic.
+A limited invite's token is computed the same way from its own secret, and is in the snapshot as long as the invite is open.
+
+Clients must use iroh's relay protocol v3, which signs the URL the client dialed. A relay accepts only the URL it is served at (and its local address, for its own node), so another relay can't replay a client's handshake to it. A relay the root adds must therefore be listed under the same URL its node serves it at.
+
+The tokens keep strangers off the relay's bandwidth; they are not what protects traffic.
 
 A relay closes any connection it hasn't admitted within 30 seconds, and lets at most 256 wait at once.
 
@@ -57,6 +61,15 @@ Relay URLs are origins (`https://host[:port]`, or `http://` for testing) of at m
   ```
 
 - The invite is a credential: anyone who holds it can add a new node until `S` is rotated. It is not needed again once a key has joined.
+
+### Limited invites
+
+The root can issue an invite that is limited in uses and time, and optionally to one name. It is an ordinary invite string whose `secret` is a random one of its own instead of `S`, so its holder uses it exactly like any other and never learns `S`. The root alone keeps `{ secret, uses, expires, name, tags }` for each; at most 256 are open at once.
+
+- A join under it uses it once, in the same step that registers the name and key. A refused join doesn't.
+- The nodes it adds get its `tags`.
+- It is closed once used up, expired or cancelled. Rotating `S`, as revoking does, closes them all.
+- A root that catches up from a replica's snapshot after a restore drops those whose token isn't in `invite_tokens` there.
 
 ## Framing
 
@@ -104,7 +117,7 @@ The anchor checks, in order:
 2. The key is not denied.
 3. Whether the key is already registered:
    - **Registered key.** `name` must equal its registered name. No proof is needed: the TLS handshake proved possession of the key. Any anchor may renew it.
-   - **New key.** It is accepted only at the root. `proof` must verify under the current `S`, compared in constant time, and `name` must be unclaimed. The root records the name and the key atomically.
+   - **New key.** It is accepted only at the root. `proof` must verify under the current `S` or the secret of an open limited invite, compared in constant time, and `name` must be unclaimed. The root records the name and the key atomically.
 4. If `anchor` (an `AnchorInfo`) is present, the key must have been approved on the root. The root then records the key as an anchor and issues an anchor certificate.
 5. If `relay` (a `RelayInfo`) is present, it must be valid (see Listing) or the join is refused. The root lists that relay with the joining key as its owner.
 
@@ -114,7 +127,7 @@ On success, the reply is `Reply::Joined { cert, anchor }`, where `anchor` is the
 
 ```
 Snapshot { version, members: name → key, denied: {key}, anchors: [AnchorInfo], relays: [RelayInfo],
-           relay_token, secret, sig }
+           relay_token, invite_tokens: token → expiry, tags: name → {tag}, secret, sig }
 sig = Ed25519_sign(root_key, "wired/1 snapshot" ‖ postcard(snapshot with secret = None, sig = []))
 ```
 
@@ -126,14 +139,16 @@ sig = Ed25519_sign(root_key, "wired/1 snapshot" ‖ postcard(snapshot with secre
   Delta { from, to, members_set: name → key, members_removed: {name},
           denied_added: {key}, denied_removed: {key},
           anchors: Option<[AnchorInfo]>, relays: Option<[RelayInfo]>, relay_token: Option<[u8; 16]>,
-          secret, sig }
+          invite_tokens: Option<token → expiry>, tags_set: name → {tag}, secret, sig }
   ```
 
   - `from` is the version of the previous frame on the stream and `to` the new version. Several changes may arrive as one delta.
-  - `members_set` holds the names that were added or whose key changed. `anchors` and `relays` are the full lists, sent only when they changed, as is `relay_token`.
+  - `members_set` holds the names that were added or whose key changed. `anchors` and `relays` are the full lists, sent only when they changed, as are `relay_token` and `invite_tokens`.
+  - `tags_set` holds all the tags of each node whose tags changed. An empty set removes the entry.
   - `sig` is the root's signature on the snapshot at `to`.
   - The watcher applies a delta to the state of the previous frame *on this stream*, which can be older than the state it holds. It then handles the result like a full snapshot, signature check included. A delta whose `from` doesn't match is a protocol error: the watcher drops the session and reconnects.
 - An anchor serves at most 4 `Watch` streams per peer at once, and refuses more with `Protocol`.
+- `tags` has no entry for a node without tags. Revoking a node removes its entry. A node has at most 32 tags, spelled like names.
 - `secret` is sent only to anchors, so replicas can hand out current invites. Members receive `None`. Each frame carries the current value.
 - A node takes a snapshot only if `sig` verifies under the root key and `version` is higher than the one it has. Anything else is ignored.
 - Each member and replica keeps one Watch session open:
@@ -156,8 +171,9 @@ sig = Ed25519_sign(root_key, "wired/1 snapshot" ‖ postcard(snapshot with secre
 
 - `Open::Service { name }` asks for a byte stream to a service on the peer.
 - The peer replies `ServiceOk` and the raw byte stream follows, or it replies `Error` and closes the stream.
-- A service may have an allowlist of node names. A peer that isn't on it gets `Denied`. Names are bound to keys by certificates and are unique in the network.
+- A service may have an allowlist of node names and tags (`tag:<tag>`). A peer that isn't on it by name or tag gets `Denied`. It is checked when a stream is opened, against the tags in the network state the peer serving it has then. Names are bound to keys by certificates and are unique in the network.
 - Services are addressed as `service@node`.
+- `Open::Ping` is answered with `Reply::Pong`, to measure a round trip.
 
 ## Revocation
 
@@ -182,7 +198,7 @@ Limits:
 A replica can't become the root. Only the root holds the root key, and invites, certificates and every node's trust all name it. With the root key gone, nothing can issue anchor certificates. Replicas renew at the root once less than half their lifetime is left, so their certificates run out 15 to 30 days after the root's last renewal. Member certificates they issued stop verifying at the same time.
 
 Recovery is one of these:
-- **Restore the root's state directory.** The key (`<name>.key`) never changes. `anchor/state` does. A root restored from a stale copy catches up from the other anchors listed in it (see Network state). If none answers, it publishes the stale state at a `version` taken from its clock, so nodes apply it: joins, revocations and rotations made since the copy are lost and have to be redone.
+- **Restore the root's key and state** from a backup. The key never changes. Older state is brought up to date from a replica if one answers (see Network state). If none answers, the root publishes the older state at a `version` taken from its clock, so nodes apply it: joins, revocations and rotations made since the backup are lost and have to be redone.
 - **Start a new network** with a new root key and `network_id`, and have every node join again with its invite. Nodes ignore cached state for another `network_id` or root.
 
 ## Errors
@@ -203,6 +219,8 @@ Recovery is one of these:
 
 ## Administration
 
-A running anchor listens on a Unix socket at `<state_dir>/anchor/admin.sock`. The socket has mode 0600 and sits in a 0700 directory.
-- **Request:** one line, one of `invite`, `rotate`, `revoke <name>`, `approve <id>`, `members`, `relays`, `relay add <url>`, `relay remove <url>` or `status` (the anchor's connection to its home relay).
+A running node listens on a Unix socket in its state directory: an anchor at `anchor/admin.sock`, a member at `run/<name>.sock`. The socket has mode 0600 and sits in a 0700 directory.
+- **Request:** one line, one of:
+  - on any node: `status`, `ping <node>`, `members`, `relays`, `invite`
+  - on the root: `rotate`, `invite new [uses=<n>] [expires=<seconds>] [name=<node>] [tag=<tag>]...`, `invites`, `invites cancel <id>`, `revoke <name>`, `tag <node> [<tag>...]`, `approve <id>`, `relay add <url>`, `relay remove <url>`
 - **Response:** `ok` followed by the output, or `error: <message>`.

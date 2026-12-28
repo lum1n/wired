@@ -23,7 +23,7 @@ declare -A run=(
 )
 langs=(rust go node swift)
 
-"$root/target/debug/wired" anchor --name vps --port 0 --qad-port 0 --public-host 127.0.0.1 \
+"$root/target/debug/wired" anchor --new --name vps --port 0 --qad-port 0 --public-host 127.0.0.1 \
     --state-dir "$work/vps" >"$work/invite" 2>"$work/vps.log" & pids+=($!)
 for _ in $(seq 50); do [[ -s "$work/invite" ]] && break; sleep 0.1; done
 export WIRED_INVITE=$(cat "$work/invite")
