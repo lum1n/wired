@@ -2,7 +2,8 @@
 #   wired-node-<version>-<platform>.tar.gz   the Node binding, ready to load (wired-node/index.js)
 #   wired-<version>-<platform>.tar.gz        the `wired` CLI
 #   wired-go-<version>-<platform>.tar.gz     libwired_ffi.a for the Go binding (bindings/go/scripts/fetch.sh)
-# plus SHA256SUMS. Linux builds run on Ubuntu 22.04 so they load on glibc 2.35 and newer
+# plus SHA256SUMS, and the tag bindings/go/v<version>, which is what `go get` needs to find a
+# version of a module in a subdirectory. Linux builds run on Ubuntu 22.04 so they load on glibc 2.35 and newer
 # (Debian 12, which Nudge's image uses, has 2.36).
 name: release
 
@@ -80,3 +81,8 @@ jobs:
         run: |
           case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
           gh release create "$GITHUB_REF_NAME" $pre --repo "$GITHUB_REPOSITORY" --generate-notes out/*
+      - name: Tag the Go module
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/bindings/go/$GITHUB_REF_NAME" -f "sha=$GITHUB_SHA"
