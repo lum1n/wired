@@ -27,6 +27,9 @@ const ED25519_PKCS8_PREFIX: [u8; 16] =
 const ED25519_SPKI_PREFIX: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
 
 pub fn provider() -> Arc<CryptoProvider> {
+    // Deprecated for lacking post-quantum key exchange. The alternative, aws-lc-rs, needs a C
+    // toolchain for every platform the bindings are built for.
+    #[allow(deprecated)]
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
