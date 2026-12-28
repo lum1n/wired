@@ -1,0 +1,30 @@
+# Example for `wired run --config /etc/wired/wired.toml`. Unknown keys are refused.
+
+name = "laptop"
+role = "member"            # or "anchor", or "replica" (an anchor for the network of the invite)
+
+# Needed only the first time this node joins.
+invite_file = "/etc/wired/invite"
+
+# Where keys and state live. Default: $WIRED_STATE_DIR, then ~/.config/wired.
+# state_dir = "/var/lib/wired"
+
+[expose.api]
+target = "127.0.0.1:8080"
+allow = ["vps", "tag:backend"]   # leave out to let in every member
+http_identity = true             # adds Wired-Node, Wired-Node-Id and Wired-Tags headers
+
+[forward]
+"127.0.0.1:5432" = "postgres@vps"
+
+# Serve a relay behind a TLS-terminating proxy:
+# [relay]
+# url = "https://robin.exe.xyz"
+# bind = "127.0.0.1:8790"
+
+# For the anchor roles:
+# [anchor]
+# port = 7443
+# qad_port = 7842
+# public_host = "vps.example.com"
+# public_relay = true

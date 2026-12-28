@@ -181,7 +181,13 @@ async fn replica_keeps_the_network_running_when_the_root_is_down() {
     echo(&laptop, "echo@desktop").await.unwrap();
 
     // New keys still need the root.
-    let stranger = member("stranger", &invite.encode()).await.unwrap_err();
+    let stranger = Node::builder("stranger")
+        .invite(invite)
+        .join_timeout(Duration::from_secs(1))
+        .ephemeral()
+        .spawn()
+        .await
+        .unwrap_err();
     assert_eq!(code(&stranger), Some(ErrorCode::NotPrimary), "{stranger:#}");
 
     for n in [laptop, desktop, vps2] {
@@ -416,4 +422,28 @@ async fn a_revoke_that_cannot_be_saved_takes_effect_but_reports_it() {
     assert!(!vps.members().iter().any(|m| m.name == "laptop"));
     vps.close().await;
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_comes_back_from_a_backup_file() {
+    init_logs();
+    let (dir, other) = (temp_dir("backup"), temp_dir("restored"));
+    let spawn = |dir: &PathBuf| Node::builder("vps").anchor(local_anchor(None)).state_dir(dir).spawn();
+    let vps = spawn(&dir).await.unwrap();
+    let laptop = member("laptop", &vps.invite()).await.unwrap();
+    let backup = wired_core::backup::create(&dir).unwrap();
+    let id = vps.id();
+    laptop.close().await;
+    vps.close().await;
+
+    assert!(wired_core::backup::restore(&dir, &backup).is_err(), "overwrote a live state directory");
+    assert!(wired_core::backup::restore(&other, &backup[..backup.len() / 2]).is_err());
+    assert_eq!(wired_core::backup::restore(&other, &backup).unwrap(), "vps");
+    let vps = spawn(&other).await.unwrap();
+    assert_eq!(vps.id(), id);
+    assert!(vps.members().iter().any(|m| m.name == "laptop"));
+    vps.close().await;
+    for d in [dir, other] {
+        std::fs::remove_dir_all(d).ok();
+    }
 }

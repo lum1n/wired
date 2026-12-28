@@ -2,14 +2,14 @@
 //! state, pushing it to watchers, and the admin operations.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
     cert, frame,
-    invite::{AnchorInfo, NetworkSecret, RelayInfo},
+    invite::{AnchorInfo, Invite, InviteOptions, NetworkSecret, OpenInvite, RelayInfo},
     node::{Inner, Node, valid_name, warn_unsaved},
     peer::{Refusal, reply_err, request},
     proto::{
@@ -26,12 +26,30 @@ use tracing::{debug, warn};
 const CATCH_UP: Duration = Duration::from_secs(5);
 /// Watch streams one peer may hold open at once. A node needs one.
 pub(crate) const MAX_WATCHES: usize = 4;
+/// Limited invites open at once. Their tokens travel in every snapshot.
+const MAX_INVITES: usize = 256;
+const MAX_TAGS: usize = 32;
+
+/// A limited invite that can still be used, as listed by [`Node::invites`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingInvite {
+    /// Names it for [`Node::cancel_invite`]. Not a secret.
+    pub id: String,
+    /// How many more nodes it can add.
+    pub uses: u32,
+    /// Unix seconds.
+    pub expires: u64,
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+}
 
 pub(crate) struct AnchorState {
     /// How to reach this anchor; published in the snapshot.
     pub(crate) info: AnchorInfo,
     /// Root only: replica keys allowed to become anchors.
     pub(crate) approved: Mutex<BTreeSet<[u8; 32]>>,
+    /// Root only: limited invites that can still be used. Lock it after `Inner::snap`, never before.
+    pub(crate) invites: Mutex<Vec<OpenInvite>>,
     /// Latest snapshot, for `Watch` streams.
     pub(crate) updates: watch::Sender<Arc<Snapshot>>,
     /// Open `Watch` streams per peer.
@@ -53,7 +71,12 @@ impl Inner {
             if !change(&mut next) {
                 return Ok(());
             }
-            seal(&mut next, self.ep.secret_key(), token);
+            let open = {
+                let mut invites = self.anchor_state().invites.lock().unwrap();
+                invites.retain(|i| i.expires > cert::now_unix());
+                invite_tokens(&self.network_id, &invites)
+            };
+            seal(&mut next, self.ep.secret_key(), token, open);
             *guard = Arc::new(next);
             guard.clone()
         };
@@ -142,21 +165,45 @@ impl Inner {
                 let mut exporter = [0u8; 32];
                 conn.export_keying_material(&mut exporter, JOIN_EXPORTER_LABEL, b"")
                     .map_err(|_| Refusal(ErrorCode::Protocol, "tls exporter unavailable".into()))?;
-                let valid = proof
-                    .is_some_and(|p| self.secret.read().unwrap().verify_mac(&[JOIN_MAC_CONTEXT, &rk, &exporter], &p));
-                if !valid {
-                    return Err(Refusal(ErrorCode::Unauthorized, "invalid join proof (old invite?)".into()));
-                }
+                let Some(proof) = proof else {
+                    return Err(Refusal(ErrorCode::Unauthorized, "a new node needs a join proof".into()));
+                };
+                let proves = |s: &NetworkSecret| s.verify_mac(&[JOIN_MAC_CONTEXT, &rk, &exporter], &proof);
+                // Either the network's own invite, or one of the limited ones.
+                let limited = if proves(&self.secret.read().unwrap()) {
+                    None
+                } else {
+                    let invites = self.anchor_state().invites.lock().unwrap();
+                    let Some(invite) = invites.iter().find(|i| proves(&i.secret)) else {
+                        return Err(invite_gone());
+                    };
+                    if let Some(only) = &invite.name
+                        && only != name
+                    {
+                        return Err(Refusal(ErrorCode::Unauthorized, format!("this invite is only for {only:?}")));
+                    }
+                    Some(invite.secret.clone())
+                };
                 if anchor.is_some() && !approved(&rk) {
                     return Err(not_approved(remote));
                 }
                 // Check and claim under the snapshot lock, so concurrent joins
                 // cannot both take the same name.
-                let mut taken = false;
+                let (mut taken, mut gone) = (false, false);
                 let saved = self.update_snapshot(|s| {
                     if s.members.contains_key(name) || s.name_of(&rk).is_some() {
                         taken = true;
                         return false;
+                    }
+                    if let Some(secret) = &limited {
+                        // Checked again and used up under the lock, so it never adds too many.
+                        let Some(tags) = self.anchor_state().use_invite(secret) else {
+                            gone = true;
+                            return false;
+                        };
+                        if !tags.is_empty() {
+                            s.tags.insert(name.to_string(), tags);
+                        }
                     }
                     s.members.insert(name.to_string(), rk);
                     if let Some(info) = anchor {
@@ -165,6 +212,9 @@ impl Inner {
                     true
                 });
                 warn_unsaved(saved);
+                if gone {
+                    return Err(invite_gone());
+                }
                 if taken {
                     return Err(Refusal(ErrorCode::NameTaken, format!("name {name:?} belongs to another key")));
                 }
@@ -254,6 +304,11 @@ impl Inner {
         Ok(snap)
     }
 
+    /// A public name for an invite. Its relay token would do, but that lets its holder onto the relays.
+    fn invite_id(&self, invite: &OpenInvite) -> String {
+        data_encoding::HEXLOWER.encode(&invite.secret.mac(&[b"wired/1 invite-id"])[..6])
+    }
+
     /// Root: re-signs its own anchor certificate at half its lifetime.
     pub(crate) async fn renew_root_loop(self: Arc<Self>) {
         loop {
@@ -265,18 +320,32 @@ impl Inner {
         }
     }
 
+    /// Makes every invite so far useless, the limited ones included: whoever is being shut
+    /// out may have seen one.
     fn rotate_secret(&self) {
         *self.secret.write().unwrap() = NetworkSecret::generate();
+        self.anchor_state().invites.lock().unwrap().clear();
     }
+}
+
+/// What relays need to know of the limited invites: the token of each, and when it expires.
+pub(crate) fn invite_tokens(network_id: &[u8; 16], invites: &[OpenInvite]) -> BTreeMap<[u8; 16], u64> {
+    invites.iter().map(|i| (relay::token(network_id, &i.secret), i.expires)).collect()
 }
 
 /// Root: moves `snap` to a new version, with the relay token of the current join
 /// secret, and signs it. Versions are at least the clock in Unix milliseconds, so a
 /// root restarted from older state still outranks every snapshot it published before.
-pub(crate) fn seal(snap: &mut Snapshot, root: &SecretKey, relay_token: [u8; 16]) {
+pub(crate) fn seal(
+    snap: &mut Snapshot,
+    root: &SecretKey,
+    relay_token: [u8; 16],
+    invite_tokens: BTreeMap<[u8; 16], u64>,
+) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     snap.version = (snap.version + 1).max(now);
     snap.relay_token = relay_token;
+    snap.invite_tokens = invite_tokens;
     snap.secret = None;
     snap.sign(root);
 }
@@ -309,6 +378,33 @@ impl Drop for WatchSlot<'_> {
             }
         }
     }
+}
+
+impl AnchorState {
+    /// Uses the invite with `secret` once. Returns the tags it gives, or `None` if it is used
+    /// up, expired or cancelled.
+    fn use_invite(&self, secret: &NetworkSecret) -> Option<BTreeSet<String>> {
+        let mut invites = self.invites.lock().unwrap();
+        let i = invites.iter().position(|i| i.secret == *secret && i.expires > cert::now_unix())?;
+        let tags = invites[i].tags.clone();
+        invites[i].uses -= 1;
+        if invites[i].uses == 0 {
+            invites.remove(i);
+        }
+        Some(tags)
+    }
+}
+
+fn invite_gone() -> Refusal {
+    Refusal(ErrorCode::Unauthorized, "this invite was replaced or cancelled, has expired, or was already used".into())
+}
+
+fn check_tags(tags: &BTreeSet<String>) -> Result<()> {
+    ensure!(tags.len() <= MAX_TAGS, "at most {MAX_TAGS} tags per node");
+    for t in tags {
+        ensure!(valid_name(t), "invalid tag {t:?}: use 1-63 of [a-z0-9-]");
+    }
+    Ok(())
 }
 
 fn not_approved(key: PublicKey) -> Refusal {
@@ -385,6 +481,7 @@ impl Node {
         inner
             .update_snapshot(|s| {
                 s.members.remove(name);
+                s.tags.remove(name);
                 s.anchors.retain(|a| a.id != key);
                 s.relays.retain(|r| r.owner != Some(key));
                 s.denied.insert(key);
@@ -402,6 +499,99 @@ impl Node {
         // Bump the version so replicas pick up the new secret, and relays the new token.
         self.inner.update_snapshot(|_| true).context(UNSAVED)?;
         Ok(self.invite())
+    }
+
+    /// An invite that adds a limited number of nodes and expires. Unlike [`Node::invite`], it
+    /// is no use once spent, so it suits handing to others. Revoking a node or rotating the
+    /// invite cancels it.
+    pub fn create_invite(&self, options: InviteOptions) -> Result<String> {
+        self.require_root("create invites")?;
+        let InviteOptions { uses, expires_in, name, tags } = options;
+        ensure!(uses > 0, "an invite must have at least one use");
+        ensure!(expires_in.as_secs() > 0, "an invite must last at least a second");
+        check_tags(&tags)?;
+        if let Some(n) = &name {
+            ensure!(valid_name(n), "invalid node name {n:?}: use 1-63 of [a-z0-9-]");
+            ensure!(!self.inner.snapshot().members.contains_key(n), "{n:?} is already in the network");
+        }
+        let secret = NetworkSecret::generate();
+        let expires = cert::now_unix().saturating_add(expires_in.as_secs());
+        let open = OpenInvite { secret: secret.clone(), uses, expires, name, tags };
+        let mut full = false;
+        self.inner
+            .update_snapshot(|_| {
+                let mut invites = self.inner.anchor_state().invites.lock().unwrap();
+                invites.retain(|i| i.expires > cert::now_unix());
+                full = invites.len() >= MAX_INVITES;
+                if !full {
+                    invites.push(open);
+                }
+                !full
+            })
+            .context(UNSAVED)?;
+        ensure!(!full, "{MAX_INVITES} invites are already open; cancel some first");
+        Ok(Invite { secret, ..self.inner.invite() }.encode())
+    }
+
+    /// The limited invites that can still be used (root only; empty elsewhere).
+    pub fn invites(&self) -> Vec<PendingInvite> {
+        let Some(anchor) = &self.inner.anchor else { return Vec::new() };
+        let invites = anchor.invites.lock().unwrap();
+        let open = invites.iter().filter(|i| i.expires > cert::now_unix());
+        open.map(|i| PendingInvite {
+            id: self.inner.invite_id(i),
+            uses: i.uses,
+            expires: i.expires,
+            name: i.name.clone(),
+            tags: i.tags.iter().cloned().collect(),
+        })
+        .collect()
+    }
+
+    /// Cancels a limited invite, by its id from [`Node::invites`].
+    pub fn cancel_invite(&self, id: &str) -> Result<()> {
+        self.require_root("cancel invites")?;
+        let mut found = false;
+        self.inner
+            .update_snapshot(|_| {
+                let mut invites = self.inner.anchor_state().invites.lock().unwrap();
+                let before = invites.len();
+                invites.retain(|i| self.inner.invite_id(i) != id);
+                found = invites.len() != before;
+                found
+            })
+            .context(UNSAVED)?;
+        ensure!(found, "no open invite {id:?}");
+        Ok(())
+    }
+
+    /// Sets the tags of `node` to exactly `tags`. Allowlists with `tag:<tag>` apply the change
+    /// to streams opened from then on; those already open stay.
+    pub fn set_tags<I, S>(&self, node: &str, tags: I) -> Result<()>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.require_root("tag nodes")?;
+        let tags: BTreeSet<String> = tags.into_iter().map(Into::into).collect();
+        check_tags(&tags)?;
+        let mut known = false;
+        self.inner
+            .update_snapshot(|s| {
+                known = s.members.contains_key(node);
+                if !known || s.tags.get(node).cloned().unwrap_or_default() == tags {
+                    return false;
+                }
+                if tags.is_empty() {
+                    s.tags.remove(node);
+                } else {
+                    s.tags.insert(node.to_string(), tags);
+                }
+                true
+            })
+            .context(UNSAVED)?;
+        ensure!(known, "unknown node {node:?}");
+        Ok(())
     }
 
     /// Lists a relay at `url` for the whole network, e.g. a relay another node

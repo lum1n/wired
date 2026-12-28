@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::invite::{AnchorInfo, NetworkSecret, RelayInfo};
 
 pub const ALPN: &[u8] = b"wired/1";
-pub const PROTOCOL_VERSION: u8 = 3;
+pub const PROTOCOL_VERSION: u8 = 4;
 
 /// Label for the TLS exporter that binds a join proof to its QUIC session.
 pub const JOIN_EXPORTER_LABEL: &[u8] = b"wired/1 join";
@@ -25,6 +25,9 @@ pub const JOIN_MAC_CONTEXT: &[u8] = b"wired/1 join-proof";
 pub const CERT_SIG_CONTEXT: &[u8] = b"wired/1 cert";
 /// Domain-separation prefix for the root's signature on a snapshot.
 pub const SNAPSHOT_SIG_CONTEXT: &[u8] = b"wired/1 snapshot";
+
+/// Marks an allowlist entry as a tag rather than a node name. Names can't contain `:`.
+pub const TAG_PREFIX: &str = "tag:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
@@ -74,6 +77,11 @@ pub struct Snapshot {
     /// What a node the network doesn't know yet presents to relays, so it can join through
     /// them: derived from the join secret (see [`crate::relay::token`]), so it changes with it.
     pub relay_token: [u8; 16],
+    /// Relay tokens of the limited invites still open, with when each expires (Unix seconds).
+    /// Relays admit a node presenting one, so it can join through them.
+    pub invite_tokens: BTreeMap<[u8; 16], u64>,
+    /// Node name → its tags, for allowlists. Untagged nodes are left out.
+    pub tags: BTreeMap<String, BTreeSet<String>>,
     /// Current join secret; only sent to anchors. Not covered by `sig`.
     pub secret: Option<NetworkSecret>,
     /// The root's Ed25519 signature over `SNAPSHOT_SIG_CONTEXT ‖ postcard(snapshot)`,
@@ -88,6 +96,16 @@ impl Snapshot {
 
     pub fn name_of(&self, key: &[u8; 32]) -> Option<&str> {
         self.members.iter().find(|(_, k)| *k == key).map(|(n, _)| n.as_str())
+    }
+
+    pub fn has_tag(&self, node: &str, tag: &str) -> bool {
+        self.tags.get(node).is_some_and(|t| t.contains(tag))
+    }
+
+    /// Whether an allowlist admits `node`: by its name, or by a tag as `tag:<tag>`.
+    pub fn allows(&self, allow: &BTreeSet<String>, node: &str) -> bool {
+        allow.contains(node)
+            || allow.iter().filter_map(|a| a.strip_prefix(TAG_PREFIX)).any(|tag| self.has_tag(node, tag))
     }
 
     fn signed_bytes(&self) -> Vec<u8> {
@@ -127,6 +145,10 @@ pub struct Delta {
     pub relays: Option<Vec<RelayInfo>>,
     /// The new relay token, when it changed.
     pub relay_token: Option<[u8; 16]>,
+    /// The full list, when it changed.
+    pub invite_tokens: Option<BTreeMap<[u8; 16], u64>>,
+    /// Nodes whose tags changed, with all their tags now; none removes the entry.
+    pub tags_set: BTreeMap<String, BTreeSet<String>>,
     /// Current join secret; only sent to anchors, as in [`Snapshot`].
     pub secret: Option<NetworkSecret>,
     /// The root's signature on the snapshot at `to`, so the watcher can check what it builds.
@@ -139,6 +161,8 @@ impl Delta {
         let members_set =
             new.members.iter().filter(|(n, k)| old.members.get(*n) != Some(*k)).map(|(n, k)| (n.clone(), *k)).collect();
         let members_removed = old.members.keys().filter(|n| !new.members.contains_key(*n)).cloned().collect();
+        let cleared = old.tags.keys().filter(|n| !new.tags.contains_key(*n)).map(|n| (n.clone(), BTreeSet::new()));
+        let changed = new.tags.iter().filter(|(n, t)| old.tags.get(*n) != Some(*t));
         Delta {
             from: old.version,
             to: new.version,
@@ -149,6 +173,8 @@ impl Delta {
             anchors: (old.anchors != new.anchors).then(|| new.anchors.clone()),
             relays: (old.relays != new.relays).then(|| new.relays.clone()),
             relay_token: (old.relay_token != new.relay_token).then_some(new.relay_token),
+            invite_tokens: (old.invite_tokens != new.invite_tokens).then(|| new.invite_tokens.clone()),
+            tags_set: changed.map(|(n, t)| (n.clone(), t.clone())).chain(cleared).collect(),
             secret: None,
             sig: new.sig.clone(),
         }
@@ -178,6 +204,16 @@ impl Delta {
         if let Some(t) = self.relay_token {
             snap.relay_token = t;
         }
+        if let Some(t) = self.invite_tokens {
+            snap.invite_tokens = t;
+        }
+        for (node, tags) in self.tags_set {
+            if tags.is_empty() {
+                snap.tags.remove(&node);
+            } else {
+                snap.tags.insert(node, tags);
+            }
+        }
         snap.secret = self.secret;
         snap.sig = self.sig;
         Ok(())
@@ -205,6 +241,8 @@ pub enum Open {
     Watch,
     /// Open a byte stream to the named service.
     Service { name: String },
+    /// Ask for a `Pong`, to measure the round trip.
+    Ping,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +253,7 @@ pub enum Reply {
     ServiceOk,
     Error { code: ErrorCode, message: String },
     Delta(Delta),
+    Pong,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,10 +289,40 @@ mod tests {
             denied: denied.iter().map(|k| [*k; 32]).collect(),
             anchors: anchors.iter().map(|k| AnchorInfo { id: [*k; 32], addrs: vec![] }).collect(),
             relays: vec![],
-            relay_token: [0; 16],
-            secret: None,
-            sig: Vec::new(),
+            ..Snapshot::default()
         }
+    }
+
+    fn tags(tags: &[&str]) -> BTreeSet<String> {
+        tags.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn delta_carries_changed_tags_and_invite_tokens() {
+        let mut old = snap(1, &[("a", 1), ("b", 2), ("c", 3)], &[], &[]);
+        old.tags = [("a", &["x"][..]), ("b", &["x"]), ("c", &["y"])].map(|(n, t)| (n.to_string(), tags(t))).into();
+        old.invite_tokens = [([1; 16], 5)].into();
+        let mut new = Snapshot { version: 2, ..old.clone() };
+        new.tags.insert("a".into(), tags(&["x", "z"]));
+        new.tags.remove("b");
+        new.invite_tokens.clear();
+        let delta = Delta::between(&old, &new);
+        assert!(!delta.tags_set.contains_key("c"), "unchanged tags are not sent");
+        let mut got = old.clone();
+        delta.apply(&mut got).unwrap();
+        assert_eq!(got, new);
+    }
+
+    #[test]
+    fn allowlists_match_names_and_tags() {
+        let mut s = snap(1, &[("a", 1), ("backend", 2)], &[], &[]);
+        s.tags.insert("a".into(), tags(&["backend"]));
+        assert!(s.allows(&tags(&["tag:backend"]), "a"));
+        assert!(s.allows(&tags(&["backend"]), "backend"));
+        // A node named like a tag doesn't have it, nor the other way around.
+        assert!(!s.allows(&tags(&["tag:backend"]), "backend"));
+        assert!(!s.allows(&tags(&["backend"]), "a"));
+        assert!(!s.allows(&tags(&[]), "a"));
     }
 
     /// A replica can pass deltas on but not change them: what a watcher builds must carry the root's signature.

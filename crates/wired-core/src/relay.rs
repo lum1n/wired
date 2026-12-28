@@ -3,7 +3,7 @@
 //! TLS-terminating proxy such as exe.dev's.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, RwLock},
 };
@@ -81,6 +81,8 @@ pub(crate) struct Admission {
     denied: BTreeSet<[u8; 32]>,
     /// Admits a key the network doesn't know yet, so it can join.
     token: Option<String>,
+    /// The same for each limited invite, until it expires (Unix seconds).
+    invites: BTreeMap<String, u64>,
 }
 
 impl Admission {
@@ -93,7 +95,14 @@ impl Admission {
             members: snap.members.values().copied().chain(keys).collect(),
             denied: snap.denied.clone(),
             token: Some(bearer(&token)),
+            invites: snap.invite_tokens.iter().map(|(t, expires)| (bearer(t), *expires)).collect(),
         }
+    }
+
+    /// Whether `token` lets in a key the network doesn't know yet.
+    fn admits(&self, token: &str) -> bool {
+        self.token.as_deref() == Some(token)
+            || self.invites.get(token).is_some_and(|expires| *expires > crate::cert::now_unix())
     }
 }
 
@@ -110,9 +119,7 @@ impl AccessControl for RelayAccess {
         if admission.denied.contains(key.as_bytes()) {
             return Access::Deny { reason: Some("revoked".into()) };
         }
-        if admission.members.contains(key.as_bytes())
-            || admission.token.as_ref().is_some_and(|t| request.auth_token().as_deref() == Some(t.as_str()))
-        {
+        if admission.members.contains(key.as_bytes()) || request.auth_token().is_some_and(|t| admission.admits(&t)) {
             return Access::Allow;
         }
         Access::Deny { reason: Some("not a member of this network".into()) }

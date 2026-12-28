@@ -4585,7 +4585,9 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde",
  "tokio",
+ "toml",
  "tracing-subscriber",
  "wired",
  "wired-core",

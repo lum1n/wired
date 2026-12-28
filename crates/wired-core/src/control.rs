@@ -218,6 +218,7 @@ impl Inner {
             }
         });
         let back_to_root = (anchor != self.root).then(|| Instant::now() + PREFER_ROOT_AFTER);
+        *self.session.lock().unwrap() = Some(anchor);
         let result = loop {
             let renew_in = self.cert.read().unwrap().as_ref().map(|c| cert::remaining(c) / 2).unwrap_or(0).max(60);
             let prefer_root = async {
@@ -239,6 +240,7 @@ impl Inner {
                 _ = prefer_root => break Ok(()),
             }
         };
+        *self.session.lock().unwrap() = None;
         reader.abort();
         result
     }
